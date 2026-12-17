@@ -1,61 +1,63 @@
 # Guia Comercial Mult Portas
 
-Aplicação interna para atendimento comercial, acompanhamento individual e treinamento de conversas da equipe Mult Portas.
+Guia comercial para a equipe, com roteiro de atendimento, ferramentas de trabalho, catálogos e aulas para aprender sobre portas e esquadrias desde o início.
 
-Produção: [guia-comercial-mult-portas.eletrovale-cont.chatgpt.site](https://guia-comercial-mult-portas.eletrovale-cont.chatgpt.site)
+O Recorta Planta está disponível na página inicial, em **Ferramentas de trabalho**, com download do aplicativo portátil para Windows 10/11 de 64 bits. O programa recorta plantas baixas de PDFs digitais e escaneados, permite ajustes manuais e funciona offline. O código e a automação da versão Windows estão em `desktop-recorta-planta/`.
 
-## O que está incluído
+**Site no GitHub Pages:** [icarololiveira123-art.github.io/guia-comercial-mult-portas](https://icarololiveira123-art.github.io/guia-comercial-mult-portas/). Usa o endereço do próprio GitHub; não é necessário comprar domínio.
 
-- acesso e cadastro separados do conteúdo do guia;
-- sessão individual e dados persistidos por funcionário;
-- gestão protegida de perfis, registros e evolução da equipe;
-- roteiro comercial, timing, mensagens, controle de carteira e requisição de fábrica;
-- catálogo rápido das marcas estudadas;
-- 16 cenários de treinamento, avaliação por cinco competências e índice de aprendizado;
-- treinador generativo opcional pela Responses API e modo guiado local como contingência;
-- telas de recuperação para evitar página branca em falhas de renderização.
+## O que há no guia
 
-## Arquitetura
+| Seção | Conteúdo |
+| --- | --- |
+| Visão geral | Atividades, estudo da marca, atendimentos e indicadores da conta. |
+| Roteiro de venda | Etapas da conversa comercial, do diagnóstico ao próximo passo. |
+| Ser um bom vendedor | Postura, perguntas e prática de atendimento. |
+| Treino prático | Simulações de conversas e avaliação guiada. |
+| Timing | Quando abordar, acompanhar e avançar com o cliente. |
+| Mensagem rápida | Planejamento e cópia de mensagens comerciais. |
+| Convite Feirão | Personalização de convites por perfil de cliente. |
+| Requisição fábrica | Preenchimento e exportação de requisições. |
+| Catálogos | Biblioteca de marcas com abas Aprender, Fichas e PDFs. |
+| Controle | Pendências e carteira de clientes. |
+| Marketing diário | Cinco contadores, resumo para WhatsApp e histórico por dia e por conta. |
+| Gestão | Indicadores e rotina comercial pessoal. |
 
-- Next.js 16 + React 19 sobre Vinext/Vite;
-- Cloudflare Worker como entrada HTTP;
-- Cloudflare D1 e Drizzle para usuários, sessões e estado individual;
-- inicialização idempotente do esquema D1 para recuperar automaticamente bancos novos ou ainda não migrados;
-- cookies de sessão `HttpOnly`, validação de origem e respostas de API sem cache;
-- estado persistido com contrato versionado, limites de tamanho e normalização no servidor;
-- GitHub como espelho versionado do código; o domínio oficial do Sites é o único runtime autenticado.
+A navegação no topo reúne os módulos em Início, Aprender, Atender, Operação e Indicadores. Mensagens e Feirão usam etapas de contexto, prévia e modelos. Os módulos existentes e os dados de cada conta foram preservados.
 
-A tela de autenticação vive em `app/auth-screen.tsx`. O conteúdo do guia permanece em `app/page.tsx`, de modo que atualizações do conteúdo não alterem a fronteira de acesso.
+O catálogo inclui trilhas para nove marcas, com noções de materiais, tipos de medida, pontos de qualidade, exemplos e perguntas com explicação. Há cinco catálogos Brimak em PDF, cada um com roteiro de estudo e exercício. O glossário ajuda a distinguir folha, conjunto e vão acabado.
 
-## Variáveis de runtime
+O Marketing diário fica em Operação e nas ferramentas da página inicial. Os cinco contadores aceitam os botões +/− e edição direta. O resumo segue o formato da equipe e pode ser copiado. A troca de dia usa o horário de Brasília, abre contadores zerados e preserva até 366 dias registrados no histórico da própria conta. A ação Zerar contadores de hoje exige confirmação na tela e afeta apenas o dia atual.
 
-Configure os valores apenas no ambiente de hospedagem. Nunca grave segredos no código ou no Git:
+As aulas são material de estudo. Confirme especificações, composição, medidas, disponibilidade, instalação, desempenho e garantia na ficha vigente do fabricante antes de orçar. Não há uma folga de instalação universal. O catálogo geral Brimak de 2018 serve como referência histórica.
 
-- `ADMIN_PASSWORD`: segredo administrativo do servidor;
-- `OPENAI_API_KEY`: opcional; habilita o treinador generativo;
-- `OPENAI_MODEL`: opcional; o padrão é `gpt-5.6-terra`.
+## Contas e progresso no GitHub Pages
 
-Sem `OPENAI_API_KEY`, o laboratório continua operando no modo guiado, sem chamadas pagas.
+A publicação verifica dependências com `npm run audit:dependencies`. Sharp e source-map-js estão fixados em versões corrigidas. Enquanto braces 3.0.3 não tem correção oficial para GHSA-vfj7-8cjw-p6xm, o postinstall limita a profundidade dos quatro pontos de entrada recursivos. A auditoria verifica integralmente os arquivos e a proteção instalada antes de aceitar apenas esse alerta específico, incluindo suas dependências indiretas. Qualquer outro alerta alto/crítico, arquivo alterado ou falha de auditoria bloqueia a publicação. Os testes exercitam padrões normais, padrões profundos e ASTs cíclicas. Retire a mitigação quando houver uma versão oficial corrigida e verificada.
 
-## Desenvolvimento e validação
+É possível criar um login para cada funcionário. Os registros, pendências, respostas das aulas e a última seção ou etapa aberta são salvos **separadamente por conta neste navegador e aparelho**. Ao sair e entrar novamente na mesma conta, o guia retoma esse progresso. Entrar em outra conta carrega os dados dessa outra pessoa.
 
-Requisitos: Node.js `>=22.13.0`, Bash, `curl` e GNU `timeout`.
+O GitHub Pages publica arquivos estáticos e não executa o servidor de autenticação nem um banco compartilhado. Por isso, as contas locais **não sincronizam entre aparelhos ou navegadores**, e apagar os dados do navegador pode apagar cadastros e progresso. A tela de login local organiza a experiência, mas **não protege informações sensíveis** contra quem tem acesso ao aparelho ou ao armazenamento do site. Evite registrar dados sensíveis de clientes nessa versão. A gestão central de contas da equipe exige um servidor. No Pages, o treinador usa respostas guiadas, sem a API de IA.
+
+## Publicação e desenvolvimento
+
+O workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml), acionado por alterações na branch `main`, instala dependências, audita, verifica código e tipos, compila, executa testes e publica `dist-pages/` no GitHub Pages. `npm run build:github` gera a aplicação React para o caminho `/guia-comercial-mult-portas/`, junto com os arquivos públicos e PDFs. O código e os materiais do site publicado ficam acessíveis a quem visita o repositório ou o endereço do Pages.
+
+Para gerar e visualizar localmente a versão do GitHub Pages, use Node.js `>=22.13.0`:
 
 ```bash
 npm ci
-npm run dev
-npm run lint
-npm test
-npm run test:e2e
-npm run validate:artifact
+npm run build:github
+npx vite preview --config vite.github.config.ts --host 127.0.0.1
 ```
 
-`npm test` compila a aplicação e executa os contratos de autenticação, segurança, estado, hashing, renderização, exportação Excel, recuperação do esquema e qualidade do treinador. `npm run test:e2e` sobe D1 e o Worker localmente para validar cadastro zerado, persistência após sair e entrar, isolamento entre contas e bloqueio de origem externa.
+Abra o endereço `/guia-comercial-mult-portas/` indicado pelo servidor de prévia. Para executar as verificações locais do projeto, Bash, `curl` e GNU `timeout` também são necessários:
 
-## Persistência e privacidade
+```bash
+npm run lint
+npm run typecheck
+npm test
+npm run test:e2e
+```
 
-O D1 é a fonte de verdade. O navegador mantém somente uma cópia temporária e vinculada ao ID do funcionário para tolerar interrupções de rede. Uma resposta vazia bem-sucedida do servidor é tratada como conta nova e limpa qualquer cópia local antiga.
-
-A exportação de requisições gera um arquivo `.xlsx` nativo no navegador, preserva preços como números e trata todo texto como conteúdo literal — inclusive quando começa com `=`, `+`, `-` ou `@` — para não executar fórmulas vindas de campos preenchidos.
-
-As conversas enviadas ao treinador generativo usam `store: false`, identificador de segurança pseudonimizado, payload limitado e saída estruturada. A fala do cliente passa por uma política adicional para impedir que o simulador responda como vendedor ou treinador.
+O repositório mantém também as rotas de API da aplicação com servidor, autenticação e banco D1 para um ambiente com Cloudflare Worker. Esse backend **não roda no GitHub Pages**. Variáveis de servidor não devem ser gravadas no repositório e não são usadas pela versão do Pages.

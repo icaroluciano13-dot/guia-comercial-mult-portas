@@ -2,6 +2,27 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuthScreen } from "./auth-screen";
+import { WorkspaceIcon, type WorkspaceIconName } from "./workspace-icon";
+import { HomeWorkspace } from "./home-workspace";
+import { CatalogWorkspace } from "./catalog-workspace";
+import { MarketingDaily } from "./marketing-daily";
+import { QuoteRequests } from "./quote-requests";
+import { SiteAnnouncement } from "./site-announcement";
+import { normalizeMarketingDaily, type MarketingDailyState } from "./lib/marketing-daily.mjs";
+import { AccountCenter } from "./account-center";
+import { FollowUpRow } from "./followup-row";
+import { followUpStatusOptions as statusOptions, prepareFollowUpEdit } from "./lib/followup-edit.mjs";
+import { normalizeQuoteAmountCents } from "./lib/quote-amount.mjs";
+import { catalogItems as catalogItemData } from "./lib/catalog-items.mjs";
+import { catalogMatchesSearch } from "./lib/search.mjs";
+import { localApiFetch } from "./lib/github-local-api.mjs";
+import { createSharedApiFetch, SHARED_SESSION_KEY } from "./lib/shared-api-client.mjs";
+import { sharedApiBaseUrl } from "./lib/shared-api-config.mjs";
+import { applyClientProgress, collectClientProgress, normalizeClientProgress, mergeClientProgress, CLIENT_PROGRESS_EVENT } from "./lib/client-progress.mjs";
+import { migrateLegacyEmployeeLogin, recoverLegacyEmployeeData } from "./lib/local-account-migration.mjs";
+import { readPendingBackup, archiveDamagedPendingBackup } from "./lib/pending-backup.mjs";
+import { readAccessSession } from "./lib/session-check.mjs";
+import { keepLocalWorkspace } from "./lib/local-workspace-archive.mjs";
 import { guidedCustomerReply } from "./api/coach/customer-policy.mjs";
 import {
   availableDalcomadKitValues,
@@ -39,7 +60,7 @@ import {
   providerTypeOptions,
 } from "./lib/provider-message.mjs";
 
-type Section = "overview" | "script" | "seller" | "training" | "timing" | "messages" | "fair" | "factory" | "catalog" | "control" | "management";
+type Section = "overview" | "script" | "seller" | "training" | "timing" | "messages" | "fair" | "factory" | "catalog" | "control" | "quotes" | "marketing" | "management";
 type BrandId = "dalcomad" | "destak" | "casmavi" | "aluan" | "brimak" | "brasil" | "crv" | "lucasa" | "riobras";
 type Priority = "Alta" | "Média" | "Baixa";
 type TrainingLevel = "Básico" | "Intermediário" | "Avançado";
@@ -54,6 +75,11 @@ type FairEmojiMode = "mixed" | "none" | "light" | "balanced" | "expressive";
 type SaveStatus = "idle" | "saving" | "saved" | "offline" | "error" | "conflict";
 type ToastKind = "success" | "error" | "info";
 
+const IS_GITHUB_PAGES = (import.meta as ImportMeta & { env?: Record<string, string> }).env?.VITE_GITHUB_PAGES === "true";
+const IS_SHARED_API = IS_GITHUB_PAGES && Boolean(sharedApiBaseUrl);
+const LOCAL_STORAGE_MODE = IS_GITHUB_PAGES && !IS_SHARED_API;
+const publicAssetHref = (href: string) => IS_GITHUB_PAGES && href.startsWith("/") ? `/guia-comercial-mult-portas${href}` : href;
+
 type EmployeeUser = {
   id: number;
   username: string;
@@ -61,7 +87,7 @@ type EmployeeUser = {
   branch: "Araraquara" | "São Carlos";
 };
 
-type AuthMode = "login" | "register";
+type AuthMode = "login" | "register" | "setup";
 
 type AuthFormState = {
   displayName: string;
@@ -85,6 +111,7 @@ type PersistedGuideState = {
   sales?: unknown;
   timing?: unknown;
   followups?: unknown;
+  marketingDaily?: unknown;
   checks?: unknown;
   metrics?: unknown;
   training?: unknown;
@@ -282,6 +309,7 @@ type LocalFollowUp = {
   client: string;
   status: string;
   next: string;
+  amountCents: number | null;
   priority: Priority;
   done: boolean;
 };
@@ -441,7 +469,7 @@ const STORAGE = {
 };
 
 function scopedStorageKey(userId: number, key: string) {
-  return `mult-portas-guia-user-${userId}-${key}`;
+  return `${IS_SHARED_API ? "mult-portas-shared" : "mult-portas-guia"}-user-${userId}-${key}`;
 }
 
 function safelyParseJson(value: string | null): unknown {
@@ -453,6 +481,7 @@ function safelyParseJson(value: string | null): unknown {
   }
 }
 
+let sharedPagesFetch: ReturnType<typeof createSharedApiFetch> | null = null;
 async function apiFetch(path: string, init: RequestInit = {}, timeoutMs = 15_000) {
   const controller = new AbortController();
   const sourceSignal = init.signal;
@@ -461,7 +490,13 @@ async function apiFetch(path: string, init: RequestInit = {}, timeoutMs = 15_000
   else sourceSignal?.addEventListener("abort", abortFromSource, { once: true });
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(path, { ...init, credentials: "same-origin", signal: controller.signal });
+    if (IS_SHARED_API) {
+      sharedPagesFetch ??= createSharedApiFetch({ baseUrl: sharedApiBaseUrl });
+      return await sharedPagesFetch(path, { ...init, signal: controller.signal });
+    }
+    return IS_GITHUB_PAGES
+      ? await localApiFetch(path, { ...init, signal: controller.signal })
+      : await fetch(path, { ...init, credentials: "same-origin", signal: controller.signal });
   } finally {
     window.clearTimeout(timeout);
     sourceSignal?.removeEventListener("abort", abortFromSource);
@@ -502,22 +537,20 @@ type LocalPendingState = {
   state: PersistedGuideState;
   baseRevision: string | null;
   updatedAt: string;
+  clientState?: unknown;
 };
 
-function readLocalPendingState(userId: number): LocalPendingState | null {
-  if (typeof window === "undefined") return null;
+type LocalPendingBackup =
+  | { status: "valid"; pending: LocalPendingState; raw: string }
+  | { status: "damaged"; raw: string }
+  | { status: "absent" | "unavailable" };
+
+function readLocalPendingState(userId: number): LocalPendingBackup {
+  if (typeof window === "undefined") return { status: "absent" };
   try {
-    const parsed = safelyParseJson(localStorage.getItem(scopedStorageKey(userId, "pending-state-v1")));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const source = parsed as Partial<LocalPendingState>;
-    if (!source.state || typeof source.state !== "object" || Array.isArray(source.state)) return null;
-    return {
-      state: source.state,
-      baseRevision: typeof source.baseRevision === "string" ? source.baseRevision : null,
-      updatedAt: typeof source.updatedAt === "string" ? source.updatedAt : "",
-    };
+    return readPendingBackup(localStorage, scopedStorageKey(userId, "pending-state-v1")) as LocalPendingBackup;
   } catch {
-    return null;
+    return { status: "unavailable" };
   }
 }
 
@@ -534,9 +567,19 @@ const sections: { id: Section; label: string; icon: string; description: string 
   { id: "messages", label: "Mensagem rápida", icon: "✎", description: "Planeje e copie" },
   { id: "fair", label: "Convite Feirão", icon: "✉", description: "Personalize e convide" },
   { id: "factory", label: "Requisição fábrica", icon: "▤", description: "Preencha e exporte" },
-  { id: "catalog", label: "Catálogo rápido", icon: "▦", description: "Marcas e soluções" },
+  { id: "catalog", label: "Catálogos", icon: "▦", description: "Marcas e soluções" },
   { id: "control", label: "Controle", icon: "✓", description: "Pendências e carteira" },
+  { id: "quotes", label: "Pedidos de orçamento", icon: "▤", description: "Clientes, medidas e envios" },
+  { id: "marketing", label: "Marketing diário", icon: "◷", description: "Contatos do dia" },
   { id: "management", label: "Gestão", icon: "▥", description: "Indicadores e rotina" },
+];
+
+const workspaceGroups: { id: string; label: string; icon: WorkspaceIconName; sections: Section[] }[] = [
+  { id: "home", label: "Início", icon: "home", sections: ["overview"] },
+  { id: "learn", label: "Aprender", icon: "book", sections: ["catalog", "seller", "training"] },
+  { id: "serve", label: "Atender", icon: "message", sections: ["script", "messages", "fair", "timing"] },
+  { id: "operate", label: "Operação", icon: "work", sections: ["control", "quotes", "marketing", "factory"] },
+  { id: "measure", label: "Indicadores", icon: "chart", sections: ["management"] },
 ];
 
 const salesSteps = [
@@ -565,7 +608,7 @@ const salesSteps = [
       "Qual é o sentido de abertura e há espaço para a folha?",
       "O vão já está pronto ou ainda está em obra?",
     ],
-    line: "Vou confirmar o vão antes de fechar a recomendação. A referência interna é porta + 7 cm na largura e porta + 5 cm na altura, sempre validando a especificação do fabricante.",
+    line: "Vou confirmar se a medida informada é da folha, do conjunto ou do vão acabado. Depois confiro parede, abertura e a tabela do fabricante, sem aplicar uma folga universal.",
     checkpoint: "Medidas, parede, abertura e estágio da obra conferidos.",
   },
   {
@@ -1121,684 +1164,9 @@ const brandData: Record<BrandId, {
 const studiedCatalogCount = 10;
 const studiedBrandCount = Object.keys(brandData).length;
 
-const catalogItems: CatalogItem[] = [
-  {
-    id: "dalcomad-kit",
-    brand: "dalcomad",
-    family: "Kit Porta Pronta",
-    title: "Kit Porta Pronta Dalcomad",
-    code: "folha + batente/forra + guarnições + vedação; composição a confirmar",
-    spec: "Conjunto montado para agilizar a obra, com batente regulável, guarnições/vistas e borracha de vedação; a espuma expansiva entra na instalação conforme especificação.",
-    bestFor: "Obra com prazo curto, reforma e cliente que quer reduzir etapas de montagem e acabamento.",
-    pitch: "A vantagem é comprar uma solução organizada para a obra: eu confirmo o vão e a composição, e você ganha agilidade sem deixar itens escondidos no orçamento.",
-    checks: ["largura, altura e espessura do vão", "alvenaria ou drywall", "linha, cor e revestimento", "usinagem, ferragens e instalação"],
-    source: "Guia tático + site oficial",
-  },
-  {
-    id: "dalcomad-master",
-    brand: "dalcomad",
-    family: "Linhas de portas",
-    title: "Linha Master",
-    code: "Renolit ou PET-PVC · base dupla de madeira/HDF",
-    spec: "Linha de maior foco em acabamento e resistência, com revestimentos Renolit ou PET-PVC e base estruturada; indicada para uma apresentação mais sofisticada.",
-    bestFor: "Cliente exigente, ambientes internos de destaque e projetos que valorizam acabamento e resistência à umidade.",
-    pitch: "Eu apresentaria a Master quando o acabamento é parte importante da decisão: ela entrega uma leitura mais sofisticada, mas ainda precisamos confirmar cor, medida e composição.",
-    checks: ["revestimento Renolit ou PET-PVC", "cor", "preenchimento interno", "medida e sentido de abertura"],
-    source: "Guia tático + site oficial",
-  },
-  {
-    id: "dalcomad-slim",
-    brand: "dalcomad",
-    family: "Linhas de portas",
-    title: "Linha Slim",
-    code: "acabamento melamínico · medidas especiais sob consulta",
-    spec: "Linha de acabamento uniforme e custo-benefício, com base em HDF ou chapa dura; o catálogo de referência trabalha larguras padronizadas e dimensões especiais sob consulta.",
-    bestFor: "Quartos, corredores, escritórios e obras que precisam equilibrar preço, padrão e acabamento.",
-    pitch: "A Slim é uma boa comparação quando o cliente quer um acabamento organizado sem subir para a especificação mais sofisticada; vamos comparar o que está incluso.",
-    checks: ["largura e altura", "acabamento melamínico", "preenchimento", "batente e guarnição"],
-    source: "Guia tático + site oficial",
-  },
-  {
-    id: "dalcomad-standard",
-    brand: "dalcomad",
-    family: "Linhas de portas",
-    title: "Linha Standard",
-    code: "lâmina natural · base de pinus de reflorestamento",
-    spec: "Linha com aparência de madeira natural e foco em equilíbrio entre acabamento, material e compromisso ambiental.",
-    bestFor: "Cliente que quer madeira com aparência natural para quartos, salas e ambientes internos.",
-    pitch: "Quando a prioridade é sentir a madeira no ambiente, a Standard entra como uma opção natural; eu confirmo a lâmina, a cor e o conjunto antes de fechar.",
-    checks: ["lâmina/cor", "medida", "ambiente interno", "batente, guarnição e ferragens"],
-    source: "Guia tático + site oficial",
-  },
-  {
-    id: "dalcomad-eco",
-    brand: "dalcomad",
-    family: "Linhas de portas",
-    title: "Linha Eco",
-    code: "opção prática para padronização e custo-benefício",
-    spec: "Linha de entrada para projetos que precisam de praticidade e uniformidade; acabamento, preenchimento e medida devem ser definidos na ficha do produto.",
-    bestFor: "Obras de volume, quartos e clientes que priorizam solução objetiva e orçamento controlado.",
-    pitch: "Se o foco é resolver vários ambientes com uma linguagem simples, eu começaria pela Eco e compararia somente o que realmente muda entre as opções.",
-    checks: ["acabamento e cor", "preenchimento", "quantidade e medidas repetidas", "itens do kit"],
-    source: "Guia tático + site oficial",
-  },
-  {
-    id: "dalcomad-complements",
-    brand: "dalcomad",
-    family: "Complementos",
-    title: "Rodapés e compensados multilaminados",
-    code: "rodapés Usual/Ultra · compensados sob especificação",
-    spec: "Complementos para aumentar a coerência do acabamento e atender outras necessidades da obra, sem misturar esses itens ao valor da porta sem confirmação.",
-    bestFor: "Venda complementar, acabamento da obra e clientes que querem comprar mais etapas em um só atendimento.",
-    pitch: "Além da porta, posso conferir se rodapé ou outro complemento resolve uma parte da obra e evita que você precise procurar outro fornecedor.",
-    checks: ["altura e acabamento do rodapé", "quantidade de barras", "espessura e aplicação do compensado", "valor separado da porta"],
-    source: "Guia tático + site oficial",
-  },
-  {
-    id: "brimak-elite",
-    brand: "brimak",
-    family: "Linha Elite",
-    title: "Portas e janelas Linha Elite",
-    code: "pivotantes · correr · venezianas · basculantes",
-    spec: "Linha de alumínio com portas de entrada, janelas de 2, 3 e 4 folhas, venezianas, portas de correr e basculantes, em diferentes composições e acabamentos.",
-    bestFor: "Entrada principal, dormitórios, fachadas e vãos que pedem iluminação, ventilação ou abertura de correr.",
-    pitch: "A Elite reúne soluções para a fachada e para os demais vãos; eu separo a tipologia certa e confirmo medida, folhas, cor e vidro antes da cotação.",
-    checks: ["modelo e sistema de abertura", "medida e número de folhas", "cor e tipo de vidro", "puxador, fechadura, persiana ou grade"],
-    source: "Catálogo enviado",
-    documentHref: "/catalogos/brimak-linha-elite.pdf",
-  },
-  {
-    id: "brimak-super-25",
-    brand: "brimak",
-    family: "Linha SUPER 25",
-    title: "Portas Linha SUPER 25",
-    code: "pivotantes · giro · clássicas · correr e balcão",
-    spec: "Linha de portas de alumínio com modelos pivotantes, de giro, lambril, clássicos e conjuntos de correr ou balcão com 2, 3, 4 e 6 folhas.",
-    bestFor: "Entrada, sala, área de serviço, varanda, sacada e vãos maiores com necessidade de passagem e iluminação.",
-    pitch: "A SUPER 25 permite comparar presença na entrada e ganho de passagem nos modelos de correr; definimos primeiro o uso do vão e depois o desenho.",
-    checks: ["pivotante, giro, correr ou balcão", "medida e quantidade de folhas", "cor, vidro e lambril", "puxador, fechadura e sentido de abertura"],
-    source: "Catálogo enviado",
-    documentHref: "/catalogos/brimak-linha-super-25.pdf",
-  },
-  {
-    id: "brimak-l25",
-    brand: "brimak",
-    family: "Linha L25",
-    title: "Portas de alumínio Linha L25",
-    code: "camarão · suspensas · clássicas",
-    spec: "Linha de portas para uso interno e entrada, com modelos camarão, suspensos e clássicos; as soluções sem giro ajudam a aproveitar melhor a passagem.",
-    bestFor: "Divisão de ambientes com pouco espaço, portas internas e entradas que pedem solução funcional e custo-benefício.",
-    pitch: "Quando o giro atrapalha, camarão ou suspensa podem liberar a circulação; para a entrada, comparamos os modelos clássicos da mesma linha.",
-    checks: ["camarão, suspensa ou clássica", "espaço de recolhimento e vão livre", "medida, cor e vidro", "kit de arremates e ferragens"],
-    source: "Catálogo enviado",
-    documentHref: "/catalogos/brimak-linha-l25.pdf",
-  },
-  {
-    id: "brimak-pvc",
-    brand: "brimak",
-    family: "Smart Solutions PVC",
-    title: "Portas e janelas de PVC",
-    code: "pivotantes · giro · correr · janelas · maxim-ar",
-    spec: "Esquadrias com perfis de PVC multicâmaras e reforços internos, incluindo portas pivotantes e de giro, sistemas de correr, janelas e maxim-ar.",
-    bestFor: "Projetos que priorizam conforto térmico e acústico, áreas sujeitas à umidade e vãos com solução de correr ou maxim-ar.",
-    pitch: "O PVC entra quando conforto e vedação pesam na decisão; eu confirmo a tipologia, o vidro e a instalação adequada para comparar de forma justa.",
-    checks: ["sistema de abertura", "medida e reforço do vão", "tipo de vidro e persiana", "cor, ferragens e requisitos de instalação"],
-    source: "Catálogo enviado",
-    documentHref: "/catalogos/brimak-portas-janelas-pvc.pdf",
-  },
-  {
-    id: "brimak-general-2018",
-    brand: "brimak",
-    family: "Catálogo geral",
-    title: "Linhas Brilhante, Branca e Preta",
-    code: "catálogo histórico de produtos · edição 2018",
-    spec: "Referência de portas, janelas, venezianas, basculantes e puxadores com acabamentos anodizado brilhante e pintura eletrostática branca ou preta.",
-    bestFor: "Identificar famílias e modelos antigos trazidos pelo cliente e preparar uma consulta de equivalência atual.",
-    pitch: "Este material ajuda a reconhecer o produto, mas a edição é de 2018; uso como referência e confirmo a versão atual antes de prometer disponibilidade.",
-    checks: ["modelo e código reconhecido", "linha e acabamento", "medida, vidro e puxador", "equivalência, disponibilidade e prazo atuais"],
-    source: "Catálogo enviado",
-    documentHref: "/catalogos/brimak-catalogo-2018.pdf",
-  },
-  {
-    id: "destak-kit",
-    brand: "destak",
-    family: "Kit porta pronta",
-    title: "Kit Porta Pronta",
-    spec: "Porta de madeira com batente e guarnição regulável; soluções para alvenaria e drywall.",
-    bestFor: "Prazo curto, reforma e cliente que valoriza instalação organizada.",
-    pitch: "Você compra uma solução mais completa e reduz etapas de montagem e acabamento na obra.",
-    checks: ["tipo de parede", "vão e sentido de abertura", "cor e acabamento", "fechadura e ferragens"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "destak-euromax",
-    brand: "destak",
-    family: "Madeira",
-    title: "Linha Euromax",
-    code: "lisa ou frisada · batente de aço primer preto",
-    spec: "Portas de madeira lisas e frisadas, com opções de batente de aço e medidas catalogadas de 60 a 100 cm.",
-    bestFor: "Obras que precisam de padronização, resistência do batente e acabamento escuro.",
-    pitch: "A Euromax permite manter a linguagem de madeira e escolher entre lisa ou frisada sem complicar a especificação.",
-    checks: ["medida 60/70/80/90/100", "batente preto", "modelo liso ou frisado", "disponibilidade"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "destak-construmax",
-    brand: "destak",
-    family: "Madeira",
-    title: "Linha Construmax",
-    code: "lisa ou frisada · batente de aço branco",
-    spec: "Portas de madeira lisas e frisadas com batente de aço e pintura branca de acabamento.",
-    bestFor: "Ambientes claros e obras que querem um conjunto mais neutro.",
-    pitch: "Aqui a porta já conversa com uma obra clara e o batente branco ajuda a manter o conjunto visual mais leve.",
-    checks: ["vão", "cor branca", "modelo liso ou frisado", "fechadura"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "destak-colors",
-    brand: "destak",
-    family: "Acabamentos",
-    title: "Cores e base para pintura",
-    code: "mogno · branco · angelim · cerejeira · imbuia · HDF",
-    spec: "O catálogo aponta cores de madeira e HDF para pintura; o site também apresenta lisas e entalhadas em madeira.",
-    bestFor: "Cliente que começa pela cor, pelo ambiente ou pela combinação com piso e móveis.",
-    pitch: "Vamos escolher primeiro a linguagem do ambiente; depois travamos modelo, batente e acabamento para o orçamento ficar comparável.",
-    checks: ["amostra/cor exata", "luz do ambiente", "disponibilidade", "compatibilidade com batente"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "destak-sliding",
-    brand: "destak",
-    family: "Correr e complementos",
-    title: "Trilho de alumínio e rodapé MDF Ultra",
-    code: "trilho · mogno, branco, angelim, cerejeira e imbuia",
-    spec: "O catálogo apresenta trilho de alumínio para portas de correr e rodapé MDF Ultra com acabamento melamínico.",
-    bestFor: "Otimização de espaço e venda complementar de acabamento.",
-    pitch: "Se a prioridade é liberar área de circulação, a solução de correr pode ser mais coerente; já o rodapé fecha o acabamento da obra.",
-    checks: ["parede livre para correr", "comprimento do trilho", "cor", "rodapé necessário"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-portals",
-    brand: "casmavi",
-    family: "Portais de abrir",
-    title: "Realeza, Duquesa, Alteza e Marquesa",
-    code: "com ou sem grade; duplo ou abrir",
-    spec: "Portais de duas folhas, com modelos com grade e variações de medida final; linhas fortes para entrada e área social.",
-    bestFor: "Entrada ampla, fachada e cliente que quer impacto visual.",
-    pitch: "Em uma entrada maior, o portal entrega presença e pode ser escolhido entre uma leitura mais clássica, com grade, ou mais limpa.",
-    checks: ["número de folhas", "medida final", "grade", "tipo de batente/portal"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-opening",
-    brand: "casmavi",
-    family: "Portas de abrir",
-    title: "Americana, Barbara, Mexicana, Milênio, Tuolinho, Florida e Córdoba",
-    code: "modelos catalogados em 2 folhas",
-    spec: "Família de portas de abrir com opções clássicas, com trava externa, desenhos e combinações de madeira.",
-    bestFor: "Entrada ou área social com abertura convencional e escolha estética.",
-    pitch: "Quando o cliente não precisa de pivotante, a abertura tradicional oferece mais simplicidade; escolhemos o desenho que conversa com a fachada.",
-    checks: ["sentido de abertura", "folga lateral", "modelo", "trava/fechadura"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-pivot",
-    brand: "casmavi",
-    family: "Pivotantes",
-    title: "Couro, Clássica, Barcelona, Mix, Egito e Detalhe",
-    code: "folhas de 0,72 a 1,22 m em várias séries",
-    spec: "Modelos pivotantes com opções montadas em batente caixa 14 e com pivô, além de versões para vidro e arco.",
-    bestFor: "Entrada principal e área social com foco em presença, proporção e desenho.",
-    pitch: "A pivotante muda a leitura da entrada; primeiro definimos proporção e abertura, depois escolhemos textura, vidro, arco ou grade.",
-    checks: ["vão estrutural", "altura e largura da folha", "pivô e batente", "vidro/arco/grade"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-glass",
-    brand: "casmavi",
-    family: "Pivotantes para vidro",
-    title: "BBB, Barcelona, Couro longo e Mexicana para vidro",
-    code: "vidro reto, arco, 3, 4, 5 ou 7 vidros",
-    spec: "Variações com vidro em arco, friso metálico, grade e diferentes composições de vidros.",
-    bestFor: "Cliente que quer iluminação, desenho de fachada ou integração visual.",
-    pitch: "O vidro pode trazer luz e leveza; vamos decidir se o cliente quer mais transparência, mais desenho ou mais privacidade.",
-    checks: ["tipo de vidro", "quantidade de vidros", "arco ou reto", "grade/friso"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-special",
-    brand: "casmavi",
-    family: "Especiais",
-    title: "Ripada, Suíça, Madri, Toquio, Fortaleza, Catalunha e Maceió",
-    code: "linhas especiais e contemporâneas",
-    spec: "Modelos de destaque do catálogo para projetos que pedem textura, friso, desenho ou composição diferenciada.",
-    bestFor: "Cliente que já tem uma referência visual ou quer sair do padrão.",
-    pitch: "Aqui vale vender o desenho: descubro a referência do cliente e confirmo o modelo exato antes de falar em composição e prazo.",
-    checks: ["referência visual", "modelo/código", "medida especial", "prazo de fabricação"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-sliding",
-    brand: "casmavi",
-    family: "Correr",
-    title: "Correr quadriculada, panorâmica e BBB friso preto",
-    code: "2, 3 ou 4 folhas; reto ou arco",
-    spec: "Portas de correr e esquadrias com dimensões catalogadas até conjuntos amplos; opções retas e em arco.",
-    bestFor: "Otimização de espaço, vãos maiores e ambientes que precisam de abertura ampla.",
-    pitch: "A solução de correr economiza área de giro; no vão maior, comparamos folhas, desenho e medida final antes de fechar.",
-    checks: ["comprimento do trilho", "número de folhas", "reto/arco", "medida final"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-folding",
-    brand: "casmavi",
-    family: "Camarão e veneziana",
-    title: "Camarão, bang-bang, holandesa e veneziana",
-    code: "2 almofadas, 2/12/16 vidros e variações",
-    spec: "Portas camarão e venezianas de passagem, armário, bang-bang e holandesa em diferentes composições.",
-    bestFor: "Quartos, banheiros, áreas de passagem, armários e situações de pouco espaço.",
-    pitch: "Quando o giro atrapalha, a camarão ou a veneziana pode entregar circulação e ventilação com uma linguagem mais leve.",
-    checks: ["espaço de recolhimento", "ventilação/privacidade", "número de vidros", "batente e ferragens"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-windows",
-    brand: "casmavi",
-    family: "Janelas e vitrôs",
-    title: "Venezianas, vitrô de correr e maxi-ar",
-    code: "2/3/4/6 folhas; reto, arco, quadriculado ou panorâmico",
-    spec: "Janelas e venezianas de abrir, guilhotina e correr; vitrôs quadriculados, panorâmicos e maxi-ar.",
-    bestFor: "Iluminação, ventilação, quartos, cozinhas, lavanderias e fachadas.",
-    pitch: "Definimos primeiro ventilação, luz e privacidade; depois escolhemos folhas, grade, arco e tipo de abertura.",
-    checks: ["abertura", "folhas", "grade", "medida e arco"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "casmavi-complements",
-    brand: "casmavi",
-    family: "Complementos",
-    title: "Batentes, kit de correr, rodapés e guarnições",
-    code: "batentes duplos, caixilho, trilho e perfis sob medida",
-    spec: "O catálogo inclui batentes para vidro, arco, caixilho lateral, kit de correr, rodapés e várias guarnições.",
-    bestFor: "Aumentar ticket e evitar que o cliente precise comprar partes em lugares diferentes.",
-    pitch: "Antes de fechar, vou conferir se o conjunto precisa de batente, guarnição, trilho, rodapé ou complemento para ficar pronto na obra.",
-    checks: ["o que acompanha", "perfil e medida", "acabamento", "itens separados"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "aluan-l30",
-    brand: "aluan",
-    family: "Portas Linha 30",
-    title: "Premium, Palheta e Panorâmica",
-    code: "Linha 30",
-    spec: "Família indicada no site oficial; o catálogo visual apresenta lambril L30, premium pivotante e panorâmica de 2/3 folhas.",
-    bestFor: "Cliente que quer alumínio com presença visual e opções de abertura maiores.",
-    pitch: "Na Linha 30 eu começaria pela aparência e pela abertura; depois confirmo a composição e a medida disponíveis.",
-    checks: ["modelo", "cor", "folhas", "medida e abertura"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "aluan-l25",
-    brand: "aluan",
-    family: "Portas Linha 25 / Master",
-    title: "Lambril, friso, vidro, visor e pivotante",
-    code: "preta e branca no catálogo/site",
-    spec: "Lambril com puxador, friso, vidro, porta social, basculante, pivotante, vidro duplo e visor.",
-    bestFor: "Portas de giro, sociais ou pivotantes em alumínio com leitura mais limpa.",
-    pitch: "A Linha 25 permite comparar uma porta mais fechada, com vidro, friso ou visor sem sair da mesma família.",
-    checks: ["modelo e puxador", "vidro/visor", "cor", "abertura e medida"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "aluan-balcony",
-    brand: "aluan",
-    family: "Portas balcão",
-    title: "Veneziana, vitrô e quadriculada",
-    code: "3 ou 6 folhas; móveis ou fixas conforme modelo",
-    spec: "Portas balcão venezianas e vitrôs em composições de 3 e 6 folhas, com opções de vidro e quadriculado.",
-    bestFor: "Cozinha, sala, lavanderia e vãos que pedem luz, ventilação e acesso ao exterior.",
-    pitch: "Para balcão, a decisão é entre ventilação, privacidade e passagem; por isso número de folhas e grade entram cedo na conversa.",
-    checks: ["3 ou 6 folhas", "veneziana/vitrô", "grade", "cor e vão"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "aluan-windows",
-    brand: "aluan",
-    family: "Janelas e venezianas",
-    title: "Linha Master: 2, 3 ou 4 folhas",
-    code: "com ou sem grade",
-    spec: "Janelas e venezianas móveis com opções com e sem grade; o site oficial destaca branco e preto na Linha Master.",
-    bestFor: "Quartos e ambientes que precisam equilibrar ventilação e privacidade.",
-    pitch: "Vamos separar o que precisa abrir do que pode ficar fixo e escolher grade apenas onde ela realmente ajuda.",
-    checks: ["folhas móveis", "com/sem grade", "cor", "medida do vão"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "aluan-maxiar",
-    brand: "aluan",
-    family: "Vitrô e Maxi-Ar",
-    title: "Master L25: 1 ou 2 seções",
-    code: "com ou sem grade",
-    spec: "Vitrô maxi-ar em 1 e 2 seções, com ou sem grade; indicado para ventilação e vãos menores ou modulados.",
-    bestFor: "Banheiro, cozinha, lavanderia e ambientes que precisam de ventilação controlada.",
-    pitch: "O maxi-ar resolve ventilação sem exigir uma abertura de giro grande; confirmo seção, grade e medida para encaixar no ambiente.",
-    checks: ["1 ou 2 seções", "com/sem grade", "cor", "posição e medida"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "aluan-giro",
-    brand: "aluan",
-    family: "Portas de giro",
-    title: "Social, vestiário, palheta, basculante e fixa",
-    code: "Linha 25 · preto, branco e brilhante no site",
-    spec: "Portas de giro para usos distintos, incluindo social, vestiário, palheta, basculante e fixa.",
-    bestFor: "Quartos, banheiros, áreas internas, vestiários e obras de volume.",
-    pitch: "Aqui a prioridade é a função: passagem, ventilação, privacidade ou fixação. A estética vem depois sem perder a praticidade.",
-    checks: ["uso do ambiente", "ventilação", "tipo de abertura", "cor e medida"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "aluan-modular",
-    brand: "aluan",
-    family: "Vitrô e veneziana modular",
-    title: "2/4 folhas e veneziana 3/6 folhas",
-    code: "com ou sem grade; preta, branca e brilhante",
-    spec: "Linha Modular com vitrôs de 2 ou 4 folhas e venezianas de 3 ou 6 folhas, com ou sem grade.",
-    bestFor: "Obras com repetição de vãos, orçamento objetivo e necessidade de padronização.",
-    pitch: "Para volume, a modular ajuda a manter padrão, prazo de especificação e comparação de peças.",
-    checks: ["quantidade", "folhas e grade", "cor", "medidas repetidas"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "aluan-l16",
-    brand: "aluan",
-    family: "Basculante e Maxi-Ar",
-    title: "Linha 16",
-    code: "branca, preta e brilhante no catálogo/site",
-    spec: "Basculante L16 e maxi-ar em 1 ou 2 seções, com variações de acabamento mostradas no catálogo e canal oficial.",
-    bestFor: "Ambientes de ventilação, obras de volume e soluções compactas.",
-    pitch: "A Linha 16 é uma opção funcional quando ventilação e custo-benefício pesam mais que uma porta de destaque.",
-    checks: ["basculante ou maxi-ar", "1/2 seções", "cor", "medida"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "aluan-abrigo",
-    brand: "aluan",
-    family: "Abrigo L25",
-    title: "Guarnição e portinhola",
-    code: "Abrigo L25",
-    spec: "Família de abrigo com guarnição e portinhola, apresentada no canal oficial e no catálogo.",
-    bestFor: "Áreas técnicas, abrigo e fechamento funcional.",
-    pitch: "É uma solução de fechamento específico; confirmo o vão e o que precisa ficar acessível antes de cotar.",
-    checks: ["uso e acesso", "medida", "guarnição", "portinhola"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "brasil-sublime-wood",
-    brand: "brasil",
-    family: "Alumínio amadeirado",
-    title: "Sublime Amadeirado",
-    code: "Perfil 32 · catálogo 2026 · páginas 04 a 09",
-    spec: "Linha de alumínio amadeirado com portas pivotantes, lambri e ripadas; indicada para levar aparência de madeira a uma solução de alumínio.",
-    bestFor: "Entrada, fachada e cliente que quer estética amadeirada com a lógica de uma esquadria de alumínio.",
-    pitch: "Eu usaria a Sublime Amadeirado quando a aparência da madeira é importante, mas o projeto pede uma solução de alumínio; vamos confirmar modelo, medida e acabamento.",
-    checks: ["modelo pivotante, lambri ou ripado", "perfil 32", "medida e lado", "acabamento e puxador"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "brasil-sublime-black",
-    brand: "brasil",
-    family: "Alumínio preto",
-    title: "Sublime Black",
-    code: "Perfil 32 · portas e janelas",
-    spec: "Linha preta de perfil 32, com opções para portas, janelas e composições de destaque; o canal oficial também apresenta modelos ACM pivotantes e vidro miniboreal.",
-    bestFor: "Projetos contemporâneos, fachada escura e cliente que quer contraste e presença visual.",
-    pitch: "A Sublime Black funciona quando o preto precisa aparecer como parte do projeto; eu separo o modelo certo e confirmo vidro, puxador e medida.",
-    checks: ["modelo e abertura", "vidro/privacidade", "puxador", "medida, cor e disponibilidade"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "brasil-premium-black",
-    brand: "brasil",
-    family: "Alumínio preto",
-    title: "Premium Black",
-    code: "Perfil 25 · catálogo 2026 · páginas 20 a 40",
-    spec: "Linha de alumínio preto em perfil 25, com variedade para portas, janelas e esquadrias de maior presença.",
-    bestFor: "Cliente que quer acabamento preto e variedade de modelos sem partir necessariamente para o perfil 32.",
-    pitch: "A Premium Black é uma alternativa para manter a linguagem preta e comparar a solução de forma mais objetiva por modelo e perfil.",
-    checks: ["perfil 25", "tipo de porta/janela", "vidro e grade", "vão e acabamento"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "brasil-facility-black",
-    brand: "brasil",
-    family: "Alumínio preto",
-    title: "Facility Black",
-    code: "Perfil 20 nas janelas · perfil 25 nas portas",
-    spec: "Linha preta com perfis diferentes para janelas e portas, ajudando a montar uma solução funcional para ambientes variados.",
-    bestFor: "Obra residencial que precisa padronizar portas e janelas sem tratar todos os vãos como o mesmo produto.",
-    pitch: "A Facility permite organizar a obra por função: janela com um perfil, porta com outro, mantendo a leitura preta do conjunto.",
-    checks: ["janela ou porta", "perfil aplicável", "folhas, grade e vidro", "medidas repetidas"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "brasil-white-lines",
-    brand: "brasil",
-    family: "Alumínio branco",
-    title: "Sublime, Premium e Facility Brancas",
-    code: "Perfis 32, 25 e 20/25 conforme linha",
-    spec: "Famílias em alumínio branco para portas, janelas e composições mais neutras; o perfil muda conforme a linha e o produto.",
-    bestFor: "Ambiente claro, obra tradicional e cliente que quer uma esquadria discreta e fácil de combinar.",
-    pitch: "Aqui eu não escolheria só pela cor: separo Sublime, Premium ou Facility conforme o vão, a função e a composição que o cliente precisa.",
-    checks: ["linha e perfil", "tipo de abertura", "vidro/grade", "medida e prazo"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "brasil-soft",
-    brand: "brasil",
-    family: "Alumínio branco",
-    title: "Linha Soft",
-    code: "Perfil 16 nas janelas · perfil 25 nas portas",
-    spec: "Linha branca para portas e janelas, com perfil 16 nas janelas e perfil 25 nas portas conforme o índice do catálogo.",
-    bestFor: "Projetos que precisam de uma solução mais objetiva para janelas e portas de uso cotidiano.",
-    pitch: "A Soft entra bem quando a prioridade é resolver com simplicidade; ainda assim confirmo medida, abertura, vidro e o que acompanha.",
-    checks: ["janela ou porta", "perfil", "folhas e abertura", "vidro e acabamento"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "brasil-steel",
-    brand: "brasil",
-    family: "Aço",
-    title: "Inove e Evo",
-    code: "Aço branco galvanizado · pintura eletrostática",
-    spec: "Linhas de aço branco com pintura eletrostática, voltadas a soluções resistentes para portas e janelas.",
-    bestFor: "Cliente que prioriza resistência do aço, obra funcional e orçamento que pede uma alternativa ao alumínio.",
-    pitch: "Se o aço faz mais sentido pela resistência e pelo orçamento, eu comparo Inove e Evo pela composição, medida e acabamento confirmados.",
-    checks: ["Inove ou Evo", "medida e abertura", "pintura/acabamento", "vidro, grade e prazo"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "brasil-steel-primer",
-    brand: "brasil",
-    family: "Aço",
-    title: "Universal e Max",
-    code: "Aço primer · conferir acabamento final",
-    spec: "Linhas de aço primer apresentadas no catálogo, úteis quando a especificação exige uma base que ainda precisa ser finalizada ou confirmada.",
-    bestFor: "Obra que já tem definição de pintura/acabamento e cliente que aceita uma solução em aço primer.",
-    pitch: "Aqui eu confirmaria primeiro o acabamento final e a responsabilidade pela pintura; só depois compararia o valor com uma linha pronta.",
-    checks: ["Universal ou Max", "acabamento primer", "pintura final", "medida e ferragens"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "brasil-complements",
-    brand: "brasil",
-    family: "Complementos",
-    title: "Alçapão, maxi-ar, porta balcão e tela mosquiteira",
-    code: "soluções complementares do catálogo/site",
-    spec: "O mix inclui soluções para acesso técnico, ventilação, integração de ambientes e proteção contra insetos; cada item tem composição própria.",
-    bestFor: "Aumentar ticket em obras com janelas, áreas técnicas, cozinha, lavanderia e ambientes integrados.",
-    pitch: "Antes de finalizar, posso conferir se a obra precisa de algum complemento: ventilação, acesso técnico, porta balcão ou tela mosquiteira.",
-    checks: ["tipo de complemento", "medida do vão", "abertura e ventilação", "itens que acompanham"],
-    source: "Catálogo + site oficial",
-  },
-  {
-    id: "crv-nobre",
-    brand: "crv",
-    family: "Alumínio premium",
-    title: "Nobre e Nobre Black",
-    code: "portas pivotantes, panorâmicas, lambri e janelas integradas",
-    spec: "Linha premium de alumínio com fecho embutido na cor, requadros robustos, maior variedade de pivotantes, opções panorâmicas e puxadores modernos.",
-    bestFor: "Entrada principal, fachada contemporânea e cliente que valoriza design, presença e acabamento.",
-    pitch: "A Nobre é para quando a porta precisa participar da arquitetura; primeiro defino proporção e abertura, depois confirmo cor, vidro, puxador e medida.",
-    checks: ["Nobre ou Nobre Black", "pivotante, lambri ou panorâmica", "vidro e fechadura", "vão livre e requadro"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "crv-classic",
-    brand: "crv",
-    family: "Alumínio",
-    title: "Classic, Classic Plus+ e versões Black",
-    code: "fecho embutido · perfis robustos · vidro com borracha EPDM",
-    spec: "Famílias de alumínio que combinam acabamento superior, custo-benefício, estabilidade, deslizamento suave e opções prontas para instalar conforme o produto.",
-    bestFor: "Cliente que quer alumínio com boa apresentação sem necessariamente partir para a linha premium Nobre.",
-    pitch: "Na Classic eu consigo montar uma comparação equilibrada: mesma função, linhas diferentes, e o cliente entende o que muda em acabamento e composição.",
-    checks: ["Classic, Plus+ ou Black", "porta/janela/balcão", "vidro, grade e folhas", "requadro e medida"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "crv-standard-aluminum",
-    brand: "crv",
-    family: "Alumínio",
-    title: "Standard Alumínio",
-    code: "social slim, lambri, mista, veneziana, janelas e vitrôs",
-    spec: "Linha de alumínio com variedade para portas sociais, lambri, mistas, venezianas, janelas de correr e vitrôs maxi-ar.",
-    bestFor: "Obra residencial, banheiros, quartos, cozinha e projetos com repetição de vãos.",
-    pitch: "A Standard ajuda a resolver a obra por função: passagem, ventilação, iluminação ou privacidade. Depois confirmo a folha e o conjunto correto.",
-    checks: ["tipo de produto", "folhas e grade", "vidro", "medida, lado e requadro"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "crv-ideal",
-    brand: "crv",
-    family: "Aço premium",
-    title: "Ideal e Ideal Black",
-    code: "aço galvanizado · visual clean · fecho embutido",
-    spec: "Linha premium de aço acabado com design diferenciado, robustez, resistência, sistema de correr suave e menos elementos aparentes.",
-    bestFor: "Cliente que quer resistência do aço sem abrir mão de uma aparência mais limpa e atual.",
-    pitch: "A Ideal é uma forma de mostrar que aço não precisa significar acabamento pesado; vamos comparar visual, abertura e medida com o alumínio.",
-    checks: ["Ideal ou Ideal Black", "pivotante, abrir ou correr", "fecho e puxador", "medida e vidro"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "crv-inova",
-    brand: "crv",
-    family: "Aço custo-benefício",
-    title: "Inova e Inova Black",
-    code: "aço acabado · fecho sobreposto · vidro instalado conforme modelo",
-    spec: "Linha de aço voltada a economia aliada à qualidade, com opções para vários ambientes e segurança do aço galvanizado.",
-    bestFor: "Cliente sensível a preço, obra de volume e comparação entre aço e alumínio.",
-    pitch: "Se a prioridade é custo-benefício, a Inova merece entrar na comparação; eu só preciso igualar medida, vidro e composição antes de falar em preço.",
-    checks: ["Inova ou Inova Black", "vidro e grade", "medida e abertura", "composição do conjunto"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "crv-aciaco",
-    brand: "crv",
-    family: "Aço",
-    title: "Aciaço e Standard Aço",
-    code: "aço branco, preto ou primer conforme a linha",
-    spec: "Famílias de aço do catálogo para portas, janelas, venezianas, vitrôs, alçapões e soluções de obra; acabamento e composição variam por linha.",
-    bestFor: "Obra funcional, ambientes de serviço e clientes que querem alternativas em aço por medida e orçamento.",
-    pitch: "Aqui eu começo pela função do ambiente e pelo acabamento desejado; depois confiro qual família de aço realmente atende o vão.",
-    checks: ["Aciaço ou Standard Aço", "branco, preto ou primer", "grade, vidro e folhas", "medida, lado e prazo"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "crv-windows",
-    brand: "crv",
-    family: "Janelas e vitrôs",
-    title: "Correr, venezianas, integradas e maxi-ar",
-    code: "2, 3, 4 ou 6 folhas conforme a família",
-    spec: "O catálogo reúne janelas de correr, integradas, venezianas, vitrôs basculantes e maxi-ar, com opções de grade, vidro e folhas móveis.",
-    bestFor: "Quartos, cozinha, lavanderia, banheiro, fachadas e obras com vãos repetidos.",
-    pitch: "Para janela, eu não começo pelo desenho: começo por luz, ventilação e privacidade, e então escolho folhas, grade e abertura.",
-    checks: ["correr, veneziana ou maxi-ar", "folhas móveis/fixas", "grade e vidro", "medida e requadro"],
-    source: "Catálogo enviado",
-  },
-  {
-    id: "lucasa-doors",
-    brand: "lucasa",
-    family: "Portas",
-    title: "Portas Lucasa",
-    code: "catálogo oficial online · modelo e acabamento a confirmar",
-    spec: "Portas da marca Ullian/Lucasa para diferentes ambientes; o canal oficial organiza a escolha por necessidade e ambiente.",
-    bestFor: "Entrada, sala, dormitório e cliente que busca segurança, conforto e aparência de produto acabado.",
-    pitch: "Posso usar a Lucasa quando o cliente quer comparar design e conforto, mas vou confirmar o modelo exato e a composição antes de fechar.",
-    checks: ["modelo e linha", "medida e abertura", "cor/vidro", "disponibilidade e prazo"],
-    source: "Site oficial (catálogo não anexado)",
-  },
-  {
-    id: "lucasa-windows",
-    brand: "lucasa",
-    family: "Janelas",
-    title: "Janelas Lucasa",
-    code: "entrada, cozinha, sala, dormitório, lavanderia e banheiro",
-    spec: "Janelas organizadas por ambiente e necessidade, com apelo de iluminação natural, conforto térmico, proteção e durabilidade.",
-    bestFor: "Cliente que quer melhorar luz, ventilação, segurança ou conforto em um ambiente específico.",
-    pitch: "Em vez de mandar todas as opções, eu começo pelo ambiente e pelo que falta nele: luz, ventilação, privacidade ou conforto.",
-    checks: ["ambiente e função", "tipo de abertura", "medida e cor", "vidro, grade e prazo"],
-    source: "Site oficial (catálogo não anexado)",
-  },
-  {
-    id: "lucasa-performance",
-    brand: "lucasa",
-    family: "Argumentos de valor",
-    title: "Conforto, proteção e durabilidade",
-    code: "pontos do canal oficial; validar no modelo escolhido",
-    spec: "O site oficial destaca proteção contra chuva e vento, conforto térmico, luminosidade, resistência e durabilidade à ação do tempo.",
-    bestFor: "Cliente que compara somente por preço e precisa entender desempenho e uso no ambiente.",
-    pitch: "A comparação não precisa ser só pelo valor: vamos ver o que muda em proteção, conforto, luz e durabilidade no modelo específico.",
-    checks: ["modelo que sustenta o argumento", "desempenho aplicável", "composição e instalação", "garantia vigente"],
-    source: "Site oficial (catálogo não anexado)",
-  },
-  {
-    id: "riobras-doors",
-    brand: "riobras",
-    family: "Portas",
-    title: "Portas Riobras",
-    code: "catálogo oficial online · custo-benefício",
-    spec: "Portas da marca Ullian/Riobras pensadas para eficiência, praticidade, conforto e segurança, com modelos a confirmar pelo catálogo vigente.",
-    bestFor: "Cliente que quer uma solução objetiva e está comparando custo-benefício.",
-    pitch: "A Riobras entra quando o custo-benefício pesa, mas eu ainda vou igualar medida, abertura e composição para a comparação ser justa.",
-    checks: ["modelo e abertura", "medida e cor", "vidro/ferragens", "prazo e disponibilidade"],
-    source: "Site oficial (catálogo não anexado)",
-  },
-  {
-    id: "riobras-windows",
-    brand: "riobras",
-    family: "Janelas",
-    title: "Janelas Riobras",
-    code: "cozinha, sala, dormitório, lavanderia e banheiro",
-    spec: "Janelas para diferentes ambientes, com foco de comunicação em iluminação, conforto térmico, proteção e durabilidade.",
-    bestFor: "Obra residencial ou de volume que busca uma alternativa funcional e comparável.",
-    pitch: "Vou separar a opção Riobras pelo uso do ambiente e pela medida, para você comparar custo-benefício sem misturar produtos diferentes.",
-    checks: ["ambiente", "tipo de abertura e folhas", "medida e cor", "grade, vidro e prazo"],
-    source: "Site oficial (catálogo não anexado)",
-  },
-];
+const catalogItems = catalogItemData as CatalogItem[];
 
-const statusOptions = [
-  "A confirmar",
-  "Aguardando medidas",
-  "Aguardando decisão",
-  "Aguardando retorno",
-  "Negociação ativa",
-  "Transferido",
-  "Venda fechada",
-  "Não vai fechar agora",
-  "Encerrado",
-];
+
 
 const defaultFollowUps: LocalFollowUp[] = [];
 
@@ -1843,7 +1211,7 @@ function normalizeFollowUps(value: unknown): LocalFollowUp[] {
     const status = typeof source.status === "string" && statusOptions.includes(source.status) ? source.status : "A confirmar";
     const priority = source.priority === "Alta" || source.priority === "Baixa" ? source.priority : "Média";
     const id = typeof source.id === "string" && source.id.trim() ? source.id.trim().slice(0, 80) : `saved-${index + 1}`;
-    return [{ id, client, next, status, priority, done: source.done === true }];
+    return [{ id, client, next, status, amountCents: normalizeQuoteAmountCents(source.amountCents), priority, done: source.done === true }];
   });
 }
 const dailyChecks = [
@@ -2184,395 +1552,15 @@ function guidedCoach(scenario: TrainingScenario, sellerMessage: string, turn: nu
   };
 }
 
-type AccountRecord = EmployeeUser & {
-  createdAt: string;
-  dataUpdatedAt: string | null;
-  summary?: AccountSummary;
-};
-
-type AccountSummary = {
-  learningIndex: number;
-  averageScore: number;
-  rounds: number;
-  bestScore: number;
-  scenariosPracticed: number;
-  weakestSkill: TrainingSkillId | null;
-  lastPracticedAt: string | null;
-  quotes: number;
-  closed: number;
-  pendingFollowUps: number;
-  preparedFactoryItems: number;
-};
-
-const emptyAccountSummary: AccountSummary = {
-  learningIndex: 0,
-  averageScore: 0,
-  rounds: 0,
-  bestScore: 0,
-  scenariosPracticed: 0,
-  weakestSkill: null,
-  lastPracticedAt: null,
-  quotes: 0,
-  closed: 0,
-  pendingFollowUps: 0,
-  preparedFactoryItems: 0,
-};
-
-type AccountEditorState = {
-  id: number | null;
-  displayName: string;
-  username: string;
-  branch: EmployeeUser["branch"];
-  password: string;
-  confirmPassword: string;
-};
-
-function blankAccountEditor(id: number | null = null): AccountEditorState {
-  return {
-    id,
-    displayName: "",
-    username: "",
-    branch: "Araraquara",
-    password: "",
-    confirmPassword: "",
-  };
-}
-
-function formatAccountDate(value: string | null) {
-  if (!value) return "Ainda não usado";
-  const date = new Date(value.split("|", 1)[0]);
-  if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "short" }).format(date);
-}
-
-function AccountCenter({ onLogout, externalError }: { onLogout: () => Promise<void>; externalError?: string }) {
-  const [accounts, setAccounts] = useState<AccountRecord[]>([]);
-  const [selectedAccount, setSelectedAccount] = useState<AccountRecord | null>(null);
-  const [selectedState, setSelectedState] = useState<PersistedGuideState | null>(null);
-  const [selectedSummary, setSelectedSummary] = useState<AccountSummary>(emptyAccountSummary);
-  const [accountQuery, setAccountQuery] = useState("");
-  const [branchFilter, setBranchFilter] = useState<"Todas" | EmployeeUser["branch"]>("Todas");
-  const [editor, setEditor] = useState<AccountEditorState | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [detailsLoading, setDetailsLoading] = useState(false);
-  const [detailsError, setDetailsError] = useState("");
-  const [editorBusy, setEditorBusy] = useState(false);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const detailsRequestRef = useRef<{ id: number; controller: AbortController } | null>(null);
-  const detailsRequestIdRef = useRef(0);
-
-  async function loadAccounts() {
-    setLoading(true);
-    setError("");
-    try {
-      const response = await apiFetch("/api/admin/users", { cache: "no-store" });
-      const payload = await readResponseJson<{ users?: AccountRecord[]; error?: string }>(response);
-      if (!response.ok) throw new Error(payload.error || "Não foi possível carregar as contas.");
-      setAccounts(Array.isArray(payload.users) ? payload.users : []);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "Não foi possível carregar as contas.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => { void loadAccounts(); }, 0);
-    return () => {
-      window.clearTimeout(timer);
-      detailsRequestRef.current?.controller.abort();
-    };
-  }, []);
-
-  async function openAccount(account: AccountRecord) {
-    detailsRequestRef.current?.controller.abort();
-    const requestId = detailsRequestIdRef.current + 1;
-    detailsRequestIdRef.current = requestId;
-    const controller = new AbortController();
-    detailsRequestRef.current = { id: requestId, controller };
-    setSelectedAccount(account);
-    setSelectedState(null);
-    setSelectedSummary(account.summary ?? emptyAccountSummary);
-    setDetailsError("");
-    setDetailsLoading(true);
-    try {
-      const response = await apiFetch(`/api/admin/users/${account.id}`, { cache: "no-store", signal: controller.signal });
-      if (detailsRequestRef.current?.id !== requestId) return;
-      const payload = await readResponseJson<{ user?: AccountRecord; state?: PersistedGuideState | null; summary?: AccountSummary; error?: string }>(response);
-      if (detailsRequestRef.current?.id !== requestId) return;
-      if (!response.ok || !payload.user) throw new Error(payload.error || "Não foi possível abrir os dados da conta.");
-      setSelectedAccount(payload.user);
-      setSelectedState(payload.state && typeof payload.state === "object" ? payload.state : null);
-      setSelectedSummary(payload.summary ?? payload.user.summary ?? emptyAccountSummary);
-    } catch (loadError) {
-      if (controller.signal.aborted || detailsRequestRef.current?.id !== requestId) return;
-      setDetailsError(loadError instanceof Error ? loadError.message : "Não foi possível abrir os dados da conta.");
-    } finally {
-      if (detailsRequestRef.current?.id === requestId) {
-        detailsRequestRef.current = null;
-        setDetailsLoading(false);
-      }
-    }
-  }
-
-  function closeAccountDetails() {
-    detailsRequestRef.current?.controller.abort();
-    detailsRequestRef.current = null;
-    setDetailsLoading(false);
-    setDetailsError("");
-    setSelectedAccount(null);
-    setSelectedState(null);
-    setSelectedSummary(emptyAccountSummary);
-  }
-
-  function startCreate() {
-    setError("");
-    setNotice("");
-    closeAccountDetails();
-    setEditor(blankAccountEditor());
-  }
-
-  function startEdit(account: AccountRecord) {
-    setError("");
-    setNotice("");
-    setEditor({ id: account.id, displayName: account.displayName, username: account.username, branch: account.branch, password: "", confirmPassword: "" });
-  }
-
-  function closeEditor() {
-    if (editorBusy) return;
-    setEditor(null);
-  }
-
-  async function saveAccount(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!editor) return;
-    setError("");
-    setNotice("");
-    if (editor.password !== editor.confirmPassword) {
-      setError("As senhas não coincidem.");
-      return;
-    }
-    if (editor.id === null && editor.password.length < 8) {
-      setError("A senha deve ter pelo menos 8 caracteres.");
-      return;
-    }
-    if (editor.id !== null && editor.password && editor.password.length < 8) {
-      setError("A nova senha deve ter pelo menos 8 caracteres.");
-      return;
-    }
-
-    setEditorBusy(true);
-    try {
-      const endpoint = editor.id === null ? "/api/admin/users" : `/api/admin/users/${editor.id}`;
-      const response = await apiFetch(endpoint, {
-        method: editor.id === null ? "POST" : "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ displayName: editor.displayName, username: editor.username, branch: editor.branch, password: editor.password }),
-      });
-      const payload = await readResponseJson<{ user?: AccountRecord; error?: string }>(response);
-      if (!response.ok || !payload.user) throw new Error(payload.error || "Não foi possível salvar o funcionário.");
-      const wasNew = editor.id === null;
-      setEditor(null);
-      closeAccountDetails();
-      await loadAccounts();
-      setNotice(wasNew ? "Funcionário criado com sucesso." : "Perfil atualizado com sucesso.");
-    } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : "Não foi possível salvar o funcionário.");
-    } finally {
-      setEditorBusy(false);
-    }
-  }
-
-  async function deleteAccount(account: AccountRecord) {
-    if (!window.confirm(`Apagar o perfil de ${account.displayName}? Os registros e o acesso dessa conta também serão removidos.`)) return;
-    setError("");
-    setNotice("");
-    setDeletingId(account.id);
-    try {
-      const response = await apiFetch(`/api/admin/users/${account.id}`, { method: "DELETE" });
-      const payload = await readResponseJson<{ error?: string }>(response);
-      if (!response.ok) throw new Error(payload.error || "Não foi possível apagar o funcionário.");
-      if (selectedAccount?.id === account.id) {
-        closeAccountDetails();
-      }
-      if (editor?.id === account.id) setEditor(null);
-      await loadAccounts();
-      setNotice("Funcionário apagado com sucesso.");
-    } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : "Não foi possível apagar o funcionário.");
-    } finally {
-      setDeletingId(null);
-    }
-  }
-
-  const stateEntries = selectedState ? Object.entries(selectedState).filter(([, value]) => value !== undefined && value !== null) : [];
-  const visibleAccounts = accounts.filter((account) => {
-    const query = accountQuery.trim().toLocaleLowerCase("pt-BR");
-    const matchesQuery = !query || `${account.displayName} ${account.username}`.toLocaleLowerCase("pt-BR").includes(query);
-    return matchesQuery && (branchFilter === "Todas" || account.branch === branchFilter);
-  });
-  const trainedAccounts = accounts.filter((account) => (account.summary?.rounds ?? 0) > 0);
-  const averageLearning = trainedAccounts.length
-    ? Math.round(trainedAccounts.reduce((total, account) => total + (account.summary?.learningIndex ?? 0), 0) / trainedAccounts.length)
-    : 0;
-
-  return (
-    <main className="account-shell">
-      <section className="account-card" aria-labelledby="accounts-title">
-        <header className="account-header">
-          <div className="auth-brand">
-            <div className="brand-mark auth-mark">MP</div>
-            <div>
-              <strong>MULT PORTAS</strong>
-              <span>Guia comercial interno</span>
-            </div>
-          </div>
-          <div className="account-actions">
-            <button className="button primary account-new" type="button" onClick={startCreate}>Novo funcionário <span>+</span></button>
-            <button
-              className="button account-refresh"
-              type="button"
-              onClick={() => void loadAccounts()}
-              disabled={loading}
-              aria-busy={loading}
-            >
-              <span aria-hidden="true">{loading ? "…" : "↻"}</span>
-              {loading ? "Atualizando…" : "Atualizar"}
-            </button>
-            <button className="logout-button account-logout" type="button" onClick={() => void onLogout()}>Sair</button>
-          </div>
-        </header>
-
-        <div className="account-heading">
-          <span className="section-kicker">GESTÃO DE FUNCIONÁRIOS</span>
-          <h1 id="accounts-title">Perfis sob controle.</h1>
-          <p>Crie, edite ou apague perfis e consulte os registros separados de cada funcionário.</p>
-        </div>
-
-        {(error || externalError) && <div className="auth-error" role="alert">{error || externalError}</div>}
-        {notice && <div className="account-notice" role="status">✓ {notice}</div>}
-
-        <section className="account-overview" aria-label="Resumo da equipe">
-          <div><strong>{accounts.length}</strong><span>funcionários</span><small>perfis com dados separados</small></div>
-          <div><strong>{accounts.filter((account) => account.dataUpdatedAt).length}</strong><span>contas utilizadas</span><small>com registros sincronizados</small></div>
-          <div><strong>{trainedAccounts.length}</strong><span>em treinamento</span><small>com pelo menos uma rodada</small></div>
-          <div><strong>{trainedAccounts.length ? `${averageLearning}/100` : "—"}</strong><span>aprendizado médio</span><small>somente quem já treinou</small></div>
-        </section>
-
-        <div className="account-filters">
-          <label><span>Buscar funcionário</span><input value={accountQuery} onChange={(event) => setAccountQuery(event.target.value)} placeholder="Nome ou usuário" type="search" /></label>
-          <label><span>Filial</span><select value={branchFilter} onChange={(event) => setBranchFilter(event.target.value as typeof branchFilter)}><option>Todas</option><option>Araraquara</option><option>São Carlos</option></select></label>
-          <span>{visibleAccounts.length} de {accounts.length} perfis</span>
-        </div>
-
-        {loading ? (
-          <div className="account-empty" aria-live="polite">Carregando contas…</div>
-        ) : accounts.length === 0 ? (
-          <div className="account-empty">Nenhuma conta cadastrada.</div>
-        ) : visibleAccounts.length === 0 ? (
-          <div className="account-empty">Nenhum funcionário corresponde aos filtros.</div>
-        ) : (
-          <div className="account-list">
-            {visibleAccounts.map((account) => (
-              <article className={`account-row ${selectedAccount?.id === account.id ? "selected" : ""}`} key={account.id}>
-                <div className="account-avatar">{account.displayName.slice(0, 1).toUpperCase()}</div>
-                <div className="account-main">
-                  <strong>{account.displayName}</strong>
-                  <span>{account.username} · {account.branch}</span>
-                </div>
-                <div className="account-meta">
-                  <small>Cadastro</small>
-                  <span>{formatAccountDate(account.createdAt)}</span>
-                </div>
-                <div className="account-meta">
-                  <small>Registros</small>
-                  <span>{account.dataUpdatedAt ? formatAccountDate(account.dataUpdatedAt) : "Sem dados"}</span>
-                </div>
-                <div className="account-row-actions">
-                  <button className="account-open" type="button" onClick={() => void openAccount(account)}>{selectedAccount?.id === account.id ? "Atualizar" : "Abrir dados"} <span>→</span></button>
-                  <button className="account-edit" type="button" onClick={() => startEdit(account)}>Editar</button>
-                  <button className="account-delete" type="button" onClick={() => void deleteAccount(account)} disabled={deletingId === account.id}>{deletingId === account.id ? "Apagando…" : "Apagar"}</button>
-                </div>
-              </article>
-            ))}
-          </div>
-        )}
-
-        {editor && (
-          <section className="account-editor" aria-labelledby="account-editor-title">
-            <div className="account-detail-head">
-              <div>
-                <span className="section-kicker">{editor.id === null ? "NOVO FUNCIONÁRIO" : "EDITAR PERFIL"}</span>
-                <h2 id="account-editor-title">{editor.id === null ? "Criar acesso" : "Atualizar dados"}</h2>
-                <p>{editor.id === null ? "O perfil já ficará pronto para entrar no guia." : "Deixe a senha em branco para mantê-la como está."}</p>
-              </div>
-              <button className="text-button" type="button" onClick={closeEditor} disabled={editorBusy}>Fechar <span>×</span></button>
-            </div>
-            <form className="account-editor-form" onSubmit={saveAccount}>
-              <label><span>Nome completo</span><input value={editor.displayName} onChange={(event) => setEditor((current) => current ? { ...current, displayName: event.target.value } : current)} autoComplete="name" required /></label>
-              <label><span>Usuário</span><input value={editor.username} onChange={(event) => setEditor((current) => current ? { ...current, username: event.target.value } : current)} autoComplete="username" required /></label>
-              <label><span>Filial</span><select value={editor.branch} onChange={(event) => setEditor((current) => current ? { ...current, branch: event.target.value as EmployeeUser["branch"] } : current)}><option value="Araraquara">Araraquara</option><option value="São Carlos">São Carlos</option></select></label>
-              <label><span>{editor.id === null ? "Senha" : "Nova senha (opcional)"}</span><input type="password" value={editor.password} onChange={(event) => setEditor((current) => current ? { ...current, password: event.target.value } : current)} placeholder={editor.id === null ? "Mínimo de 8 caracteres" : "Deixe em branco para manter"} autoComplete="new-password" minLength={editor.id === null || editor.password ? 8 : undefined} maxLength={120} required={editor.id === null} /></label>
-              <label><span>Confirmar senha</span><input type="password" value={editor.confirmPassword} onChange={(event) => setEditor((current) => current ? { ...current, confirmPassword: event.target.value } : current)} placeholder="Repita a senha" autoComplete="new-password" minLength={editor.id === null || editor.password ? 8 : undefined} maxLength={120} required={editor.id === null || Boolean(editor.password)} /></label>
-              <div className="account-editor-actions"><button className="button ghost account-cancel" type="button" onClick={closeEditor} disabled={editorBusy}>Cancelar</button><button className="button primary" type="submit" disabled={editorBusy}>{editorBusy ? "Salvando…" : editor.id === null ? "Criar funcionário" : "Salvar alterações"}<span>→</span></button></div>
-            </form>
-          </section>
-        )}
-
-        {selectedAccount && (
-          <section className="account-detail" aria-live="polite">
-            <div className="account-detail-head">
-              <div>
-                <span className="section-kicker">REGISTROS DA CONTA</span>
-                <h2>{selectedAccount.displayName}</h2>
-                <p>{selectedAccount.username} · {selectedAccount.branch}</p>
-              </div>
-              <button className="text-button" type="button" onClick={closeAccountDetails}>Fechar <span>×</span></button>
-            </div>
-            {detailsLoading ? (
-              <div className="account-empty">Abrindo registros…</div>
-            ) : detailsError ? (
-              <div className="auth-error" role="alert">{detailsError}</div>
-            ) : (
-              <>
-                <div className="account-performance-grid">
-                  <article><span>Aprendizado</span><strong>{selectedSummary.learningIndex}/100</strong><small>{selectedSummary.rounds ? `${selectedSummary.rounds} rodadas · média ${selectedSummary.averageScore}/10` : "Treinamento ainda não iniciado"}</small></article>
-                  <article><span>Melhor resultado</span><strong>{selectedSummary.bestScore ? `${selectedSummary.bestScore}/10` : "—"}</strong><small>{selectedSummary.scenariosPracticed} cenários praticados</small></article>
-                  <article><span>Carteira informada</span><strong>{selectedSummary.quotes}</strong><small>{selectedSummary.closed} vendas fechadas</small></article>
-                  <article><span>Ações abertas</span><strong>{selectedSummary.pendingFollowUps}</strong><small>{selectedSummary.preparedFactoryItems} itens preparados para fábrica</small></article>
-                </div>
-                {stateEntries.length === 0 ? (
-                  <div className="account-empty">Esta conta ainda não possui registros salvos.</div>
-                ) : (
-                  <details className="account-raw-data">
-                    <summary>Ver dados técnicos da conta</summary>
-                    <p>Visualização para auditoria. Os registros continuam isolados e não são combinados com outros funcionários.</p>
-                    <div className="account-state-grid">
-                      {stateEntries.map(([key, value]) => (
-                        <article key={key}>
-                          <span>{key}</span>
-                          <pre>{JSON.stringify(value, null, 2)}</pre>
-                        </article>
-                      ))}
-                    </div>
-                  </details>
-                )}
-              </>
-            )}
-          </section>
-        )}
-      </section>
-    </main>
-  );
-}
-
 export default function Home() {
+  const [messageView, setMessageView] = useState<"compose" | "preview" | "examples">("compose");
+  const [fairView, setFairView] = useState<"compose" | "preview" | "examples">("compose");
   const [authUser, setAuthUser] = useState<EmployeeUser | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [workspaceAccess, setWorkspaceAccess] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [authMode, setAuthMode] = useState<AuthMode>("login");
+  const [setupAvailable, setSetupAvailable] = useState(false);
   const [authForm, setAuthForm] = useState<AuthFormState>({
     displayName: "",
     username: "",
@@ -2619,10 +1607,10 @@ export default function Home() {
   const [fairInterest, setFairInterest] = useState("");
   const [fairChannel, setFairChannel] = useState<QuickMessageChannel>("WhatsApp");
   const [fairTone, setFairTone] = useState<FairTone>("welcoming");
-  const [fairEventDate, setFairEventDate] = useState("sábado, 29/08");
-  const [fairEventTime, setFairEventTime] = useState("das 9h às 17h");
+  const [fairEventDate, setFairEventDate] = useState("");
+  const [fairEventTime, setFairEventTime] = useState("");
   const [fairCity, setFairCity] = useState("Araraquara");
-  const [fairDiscount, setFairDiscount] = useState("até 60% OFF");
+  const [fairDiscount, setFairDiscount] = useState("");
   const [fairEmojiMode, setFairEmojiMode] = useState<FairEmojiMode>("mixed");
   const [fairVariation, setFairVariation] = useState(0);
   const [catalogSearch, setCatalogSearch] = useState("");
@@ -2632,6 +1620,7 @@ export default function Home() {
   const [doneSales, setDoneSales] = useState<string[]>([]);
   const [doneTiming, setDoneTiming] = useState<string[]>([]);
   const [followUps, setFollowUps] = useState<LocalFollowUp[]>(defaultFollowUps);
+  const [marketingDaily, setMarketingDaily] = useState<MarketingDailyState>({ days: [] });
   const [dailyDone, setDailyDone] = useState<string[]>([]);
   const [metrics, setMetrics] = useState(defaultMetrics);
   const [trainingMessages, setTrainingMessages] = useState<TrainingMessage[]>([]);
@@ -2658,6 +1647,8 @@ export default function Home() {
   const [editingFactoryItemId, setEditingFactoryItemId] = useState<string | null>(null);
   const [newClient, setNewClient] = useState("");
   const [newNext, setNewNext] = useState("");
+  const [newAmount, setNewAmount] = useState("");
+  const [newAmountError, setNewAmountError] = useState("");
   const [newStatus, setNewStatus] = useState("Aguardando retorno");
   const [newPriority, setNewPriority] = useState<Priority>("Média");
   const [filterStatus, setFilterStatus] = useState("Todos");
@@ -2666,6 +1657,11 @@ export default function Home() {
   const [dataLoaded, setDataLoaded] = useState(false);
   const [dataLoadError, setDataLoadError] = useState("");
   const [dataLoadAttempt, setDataLoadAttempt] = useState(0);
+  const [catalogSyncVersion, setCatalogSyncVersion] = useState(0);
+  const [workspaceSyncNotice, setWorkspaceSyncNotice] = useState("");
+  const [damagedPendingBackup, setDamagedPendingBackup] = useState<{ userId: number; raw: string } | null>(null);
+  const [clientProgressVersion, setClientProgressVersion] = useState(0);
+  const [conflictDraftAvailable, setConflictDraftAvailable] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
   const [lastSavedAt, setLastSavedAt] = useState<Date | null>(null);
   const [today, setToday] = useState("30 JUL 2026");
@@ -2675,14 +1671,18 @@ export default function Home() {
   const voiceChunksRef = useRef<Blob[]>([]);
   const voiceFinalPartsRef = useRef<string[]>([]);
   const voiceUrlsRef = useRef<string[]>([]);
-  const pendingStateRef = useRef<{ userId: number; state: PersistedGuideState; baseRevision: string | null } | null>(null);
+  const pendingStateRef = useRef<{ userId: number; state: PersistedGuideState; baseRevision: string | null; clientState?: unknown } | null>(null);
+  const progressSnapshotRef = useRef("");
+  const progressStateRef = useRef<ReturnType<typeof normalizeClientProgress>>({ schemaVersion: 1 });
   const saveTimerRef = useRef<number | null>(null);
   const flushLoopRef = useRef<Promise<boolean> | null>(null);
+  const sessionEpochRef = useRef(0);
   const revisionRef = useRef<string | null>(null);
   const skipNextAutosaveRef = useRef(false);
+  const workspaceEditVersionRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const trainingChatEndRef = useRef<HTMLDivElement | null>(null);
-  const trainingRequestRef = useRef<{ id: number; controller: AbortController } | null>(null);
+  const trainingRequestRef = useRef<{ id: number; controller: AbortController; sellerMessage: string; audioUrl?: string } | null>(null);
   const trainingRequestIdRef = useRef(0);
   const voiceCaptureAttemptRef = useRef(0);
   const profileDialogRef = useRef<HTMLElement | null>(null);
@@ -2693,8 +1693,131 @@ export default function Home() {
   const factoryIdRef = useRef(0);
   const authUserId = authUser?.id ?? null;
 
+  const resetEmployeeWorkspace = useCallback(() => {
+    // A request from the previous account may still finish after the next
+    // account signs in. Its result must not touch the new workspace.
+    sessionEpochRef.current += 1;
+    setWorkspaceSyncNotice("");
+    setWorkspaceAccess(false);
+    progressStateRef.current = { schemaVersion: 1 };
+    progressSnapshotRef.current = "";
+    setConflictDraftAvailable(false);
+    setDamagedPendingBackup(null);
+    voiceCaptureAttemptRef.current += 1;
+    trainingRequestRef.current?.controller.abort();
+    trainingRequestRef.current = null;
+    speechRecognitionRef.current?.abort();
+    speechRecognitionRef.current = null;
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== "inactive") recorder.stop();
+    mediaRecorderRef.current = null;
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    mediaStreamRef.current = null;
+    window.speechSynthesis?.cancel();
+    voiceUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    voiceUrlsRef.current = [];
+    voiceChunksRef.current = [];
+    voiceFinalPartsRef.current = [];
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = null;
+
+    setDoneSales([]);
+    setDoneTiming([]);
+    setFollowUps([]);
+    setMarketingDaily({ days: [] });
+    setDailyDone([]);
+    setMetrics({ ...defaultMetrics });
+    setTrainingStats(emptyTrainingStats());
+    setFactoryItems([]);
+    setDrawerChecks({});
+    setMessageAudience("Cliente");
+    setMessageName("");
+    setMessageLine("Kit porta pronta");
+    setMessageEnvironment("");
+    setMessageObjective("apresentar uma opção de qualidade");
+    setMessageQuestion("");
+    setMessageChannel("WhatsApp");
+    setMessageTone("Consultivo");
+    setMessageProof({ company: true, quality: true, guarantee: true });
+    setProviderProfile("Prestador de Serviço");
+    setProviderName("");
+    setProviderType(providerTypeOptions[0]);
+    setProviderRegion("Araraquara e região");
+    setProviderObjective(providerGoalOptions[0]);
+    setProviderQuestion(providerQuestionOptions[0]);
+    setFairProfileId("neutral");
+    setFairClientName("");
+    setFairConsultantName("");
+    setFairInterest("");
+    setFairChannel("WhatsApp");
+    setFairTone("welcoming");
+    setFairEventDate("");
+    setFairEventTime("");
+    setFairCity("Araraquara");
+    setFairDiscount("");
+    setFairEmojiMode("mixed");
+    setFairVariation(0);
+    setTrainingMessages([]);
+    setTrainingFeedback(null);
+    setTrainingStarted(false);
+    setTrainingBusy(false);
+    setTrainingInputMode("voice");
+    setTrainingLevelFilter("Todos");
+    setTrainingInput("");
+    setVoiceTranscript("");
+    setVoiceInterim("");
+    setVoicePreviewUrl("");
+    setVoiceSeconds(0);
+    setVoiceStatus("Pronto para treinar por áudio");
+    setVoiceCapturePending(false);
+    setIsRecording(false);
+    setSpeakingMessageId(null);
+    setToast(null);
+    setNewClient("");
+    setNewNext("");
+    setNewAmount("");
+    setNewAmountError("");
+    setNewStatus("Aguardando retorno");
+    setNewPriority("Média");
+    setFilterStatus("Todos");
+    setFactoryWizardStep(0);
+    setFactoryWizardDraft(blankFactoryWizard());
+    setEditingFactoryItemId(null);
+    factoryIdRef.current = 0;
+    setSelectedCatalog(null);
+    setCatalogSearch("");
+    setCatalogFamily("Todas");
+    setBrand("dalcomad");
+    setActiveSalesStep(0);
+    setActiveTrainingScenario(0);
+    setActiveTimingStep(0);
+    setProfileOpen(false);
+    setProfileBusy(false);
+    setProfileError("");
+    setProfileForm({
+      displayName: "",
+      username: "",
+      branch: "Araraquara",
+      currentPassword: "",
+      newPassword: "",
+      confirmPassword: "",
+    });
+    setSection("overview");
+    setMessageView("compose");
+    setFairView("compose");
+    setSaveStatus("idle");
+    setLastSavedAt(null);
+    setHydrated(false);
+    setDataLoaded(false);
+    setDataLoadError("");
+    revisionRef.current = null;
+  }, []);
+
   const flushPendingState = useCallback(async (): Promise<boolean> => {
-    if (flushLoopRef.current) return await flushLoopRef.current;
+    // A caller from a new session must start its own flush after the previous
+    // session's in-flight request finishes, not inherit its result.
+    while (flushLoopRef.current) await flushLoopRef.current;
+    const sessionEpoch = sessionEpochRef.current;
     const loop = (async (): Promise<boolean> => {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
@@ -2703,44 +1826,50 @@ export default function Home() {
 
       while (pendingStateRef.current) {
         const pending = pendingStateRef.current;
-        pendingStateRef.current = null;
         // Never let a delayed save from one employee be sent while another
-        // employee is the active session.
-        if (!authUserId || authUserId !== pending.userId) return false;
+        // employee is the active session. Do not dequeue their pending work.
+        if (!authUserId || authUserId !== pending.userId || sessionEpochRef.current !== sessionEpoch) return false;
+        pendingStateRef.current = null;
         setSaveStatus("saving");
         try {
           const response = await apiFetch("/api/data", {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ state: pending.state, baseRevision: pending.baseRevision }),
+            body: JSON.stringify({ state: pending.state, baseRevision: pending.baseRevision, ...(IS_SHARED_API ? { clientState: pending.clientState } : {}) }),
           });
-          const payload = await readResponseJson<{ revision?: unknown; error?: string }>(response);
+          const payload = await readResponseJson<{ ok?: unknown; revision?: unknown; error?: string }>(response);
+          if (sessionEpochRef.current !== sessionEpoch) return false;
           if (!response.ok) {
             const error = new Error(payload.error || "Não foi possível salvar os dados agora.") as Error & { status?: number };
             error.status = response.status;
             throw error;
           }
-          const revision = typeof payload.revision === "string" ? payload.revision : null;
+          if (payload.ok !== true || typeof payload.revision !== "string" || !payload.revision || payload.revision.length > 256) {
+            throw new Error("O servidor não confirmou o salvamento. Seus rascunhos foram preservados.");
+          }
+          const revision = payload.revision;
           revisionRef.current = revision;
           clearScopedLocalState(pending.userId);
-          const queuedAfterSave = pendingStateRef.current as unknown as { userId: number; state: PersistedGuideState; baseRevision: string | null } | null;
+          const queuedAfterSave = pendingStateRef.current as unknown as { userId: number; state: PersistedGuideState; baseRevision: string | null; clientState?: unknown } | null;
           if (queuedAfterSave?.userId === pending.userId) {
             pendingStateRef.current = { ...queuedAfterSave, baseRevision: revision };
             writeLocalPendingState(pending.userId, {
               state: queuedAfterSave.state,
               baseRevision: revision,
               updatedAt: new Date().toISOString(),
+              ...(queuedAfterSave.clientState ? { clientState: queuedAfterSave.clientState } : {}),
             });
           }
           setLastSavedAt(new Date());
           setSaveStatus("saved");
         } catch (error) {
+          if (sessionEpochRef.current !== sessionEpoch) return false;
           if (authUserId === pending.userId && !pendingStateRef.current) pendingStateRef.current = pending;
           const status = (error as Error & { status?: number }).status;
           if (status === 401) {
             setAuthError("Sua sessão expirou. Entre novamente para sincronizar as alterações preservadas neste navegador.");
-            setHydrated(false);
-            setDataLoaded(false);
+            resetEmployeeWorkspace();
+            setIsAdmin(false);
             setAuthUser(null);
           }
           setSaveStatus(status === 409 ? "conflict" : typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "error");
@@ -2755,7 +1884,7 @@ export default function Home() {
     } finally {
       if (flushLoopRef.current === loop) flushLoopRef.current = null;
     }
-  }, [authUserId]);
+  }, [authUserId, resetEmployeeWorkspace]);
 
   useEffect(() => {
     const retryWhenOnline = () => { void flushPendingState(); };
@@ -2764,19 +1893,205 @@ export default function Home() {
   }, [flushPendingState]);
 
   useEffect(() => {
+    if (!authUserId || saveStatus !== "error") return;
+    const timer = window.setTimeout(() => { void flushPendingState(); }, 5_000);
+    return () => window.clearTimeout(timer);
+  }, [authUserId, flushPendingState, saveStatus]);
+
+  useEffect(() => {
     let cancelled = false;
-    apiFetch("/api/auth/me", { cache: "no-store" })
-      .then(async (response) => response.ok ? await readResponseJson<{ user?: EmployeeUser | null; admin?: boolean }>(response) : { user: null, admin: false })
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 12_000);
+    readAccessSession(apiFetch, controller.signal)
       .then((data) => {
         if (cancelled) return;
+        if (IS_SHARED_API && data.user) {
+          const stored = safelyParseJson(sessionStorage.getItem(SHARED_SESSION_KEY));
+          if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+            const session = stored as { userId?: unknown; legacyRecoveryRequired?: unknown };
+            if (session.userId === data.user.id && session.legacyRecoveryRequired === true) {
+              setAuthError("Entre novamente neste aparelho para concluir a transferência dos dados anteriores.");
+              setIsAdmin(false);
+              setAuthUser(null);
+              setAuthLoading(false);
+              return;
+            }
+          }
+        }
         setIsAdmin(data.admin === true);
+        setWorkspaceAccess(data.workspaceAccess === true);
         setAuthUser(data.user && typeof data.user.id === "number" ? data.user : null);
         setAuthLoading(false);
       })
-      .catch(() => {
-        if (!cancelled) setAuthLoading(false);
-      });
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setAuthError(error instanceof Error && error.name !== "AbortError" ? error.message : "A verificação do acesso demorou demais. Tente entrar novamente.");
+        setAuthLoading(false);
+      })
+      .finally(() => window.clearTimeout(timeout));
+    return () => { cancelled = true; window.clearTimeout(timeout); controller.abort(); };
+  }, []);
+
+  useEffect(() => {
+    if (!LOCAL_STORAGE_MODE) return;
+    let cancelled = false;
+    apiFetch("/api/auth/admin/status", { cache: "no-store" })
+      .then(async (response) => response.ok ? await readResponseJson<{ configured?: boolean }>(response) : { configured: true })
+      .then((data) => { if (!cancelled) setSetupAvailable(data.configured === false); })
+      .catch(() => { if (!cancelled) setSetupAvailable(false); });
     return () => { cancelled = true; };
+  }, []);
+
+  const applyStoredWorkspace = useCallback((state: PersistedGuideState | null) => {
+    const savedSales = Array.isArray(state?.sales) ? state.sales : [];
+    const savedTiming = Array.isArray(state?.timing) ? state.timing : [];
+    const savedFollowUps = Array.isArray(state?.followups) ? state.followups : null;
+    const savedChecks = Array.isArray(state?.checks) ? state.checks : [];
+    const savedMetrics = state?.metrics;
+    const savedTraining = state?.training;
+    const savedMessages = state?.messages;
+    const savedFactory = state?.factory;
+    const savedDrawerChecks = state?.drawerChecks;
+  
+    setDoneSales(savedSales.filter((item): item is string => typeof item === "string"));
+    setDoneTiming(savedTiming.filter((item): item is string => typeof item === "string"));
+    setFollowUps(Array.isArray(savedFollowUps) ? normalizeFollowUps(savedFollowUps) : []);
+    setMarketingDaily(normalizeMarketingDaily(state?.marketingDaily));
+    setDailyDone(savedChecks.filter((item): item is string => typeof item === "string"));
+    setMetrics(savedMetrics && typeof savedMetrics === "object" ? normalizeMetrics(savedMetrics) : { ...defaultMetrics });
+    if (savedTraining && typeof savedTraining === "object") {
+      const training = savedTraining as { rounds?: unknown; sessions?: unknown; best?: unknown; scenarios?: unknown; scoreHistory?: unknown; skillHistory?: unknown; scenarioStats?: unknown; lastPracticedAt?: unknown };
+      setTrainingStats({
+        rounds: Math.max(0, Math.round(Number(training.rounds ?? training.sessions) || 0)),
+        best: clampTrainingScore(Number(training.best)),
+        scenarios: Array.isArray(training.scenarios) ? training.scenarios.filter((item): item is string => typeof item === "string") : [],
+        scoreHistory: Array.isArray(training.scoreHistory)
+          ? training.scoreHistory.filter((item): item is number => typeof item === "number" && Number.isFinite(item)).map((item) => Math.max(0, Math.min(10, Math.round(item)))).slice(-120)
+          : [],
+        skillHistory: Array.isArray(training.skillHistory)
+          ? training.skillHistory.filter(isTrainingRecord).map((item) => normalizeSkillScores(item)).slice(-120)
+          : [],
+        scenarioStats: normalizeScenarioStats(training.scenarioStats),
+        lastPracticedAt: typeof training.lastPracticedAt === "string" ? training.lastPracticedAt.slice(0, 40) : null,
+      });
+    } else setTrainingStats(emptyTrainingStats());
+    setFactoryItems(savedFactory ? normalizeFactoryState(savedFactory) : []);
+    if (savedDrawerChecks && typeof savedDrawerChecks === "object" && !Array.isArray(savedDrawerChecks)) {
+      const normalizedChecks: Record<string, string[]> = {};
+      for (const [itemId, checks] of Object.entries(savedDrawerChecks).slice(0, 240)) {
+        if (Array.isArray(checks) && !["__proto__", "prototype", "constructor"].includes(itemId)) {
+          normalizedChecks[itemId] = checks.filter((item): item is string => typeof item === "string").slice(0, 40);
+        }
+      }
+      setDrawerChecks(normalizedChecks);
+    } else setDrawerChecks({});
+    const planner = savedMessages && typeof savedMessages === "object" && !Array.isArray(savedMessages)
+      ? savedMessages as Partial<{
+        name: string;
+        line: string;
+        environment: string;
+        objective: string;
+        question: string;
+        channel: QuickMessageChannel;
+        tone: QuickMessageTone;
+        proof: { company?: boolean; quality?: boolean; guarantee?: boolean };
+        audience: QuickMessageAudience;
+        provider: {
+          profile?: ProviderPresentationProfile;
+          name?: string;
+          type?: string;
+          region?: string;
+          objective?: string;
+          question?: string;
+        };
+        fair: {
+          profileId?: FairProfileId;
+          clientName?: string;
+          consultantName?: string;
+          interest?: string;
+          channel?: QuickMessageChannel;
+          tone?: FairTone;
+          eventDate?: string;
+          eventTime?: string;
+          city?: string;
+          discount?: string;
+          emojiMode?: FairEmojiMode;
+          includeEmojis?: boolean;
+        };
+      }>
+      : {};
+    setMessageAudience(planner.audience === "Prestador" ? "Prestador" : "Cliente");
+    setMessageName(typeof planner.name === "string" ? planner.name : "");
+    setMessageLine(typeof planner.line === "string" && planner.line ? planner.line : "Kit porta pronta");
+    setMessageEnvironment(typeof planner.environment === "string" ? planner.environment : "");
+    setMessageObjective(typeof planner.objective === "string" && planner.objective ? planner.objective : "apresentar uma opção de qualidade");
+    setMessageQuestion(typeof planner.question === "string" ? planner.question : "");
+    setMessageChannel(planner.channel === "Áudio" ? "Áudio" : "WhatsApp");
+    setMessageTone(planner.tone === "Direto" || planner.tone === "Próximo" ? planner.tone : "Consultivo");
+    setMessageProof({
+      company: planner.proof?.company !== false,
+      quality: planner.proof?.quality !== false,
+      guarantee: planner.proof?.guarantee !== false,
+    });
+    const savedProviderProfile: ProviderPresentationProfile = planner.provider?.profile === "Empresa" ? "Empresa" : "Prestador de Serviço";
+    const savedProviderTypeOptions = savedProviderProfile === "Empresa" ? providerCompanyTypeOptions : providerTypeOptions;
+    const savedProviderGoalOptions = savedProviderProfile === "Empresa" ? providerCompanyGoalOptions : providerGoalOptions;
+    const savedProviderQuestionOptions = savedProviderProfile === "Empresa" ? providerCompanyQuestionOptions : providerQuestionOptions;
+    setProviderProfile(savedProviderProfile);
+    setProviderName(typeof planner.provider?.name === "string" ? planner.provider.name : "");
+    setProviderType(typeof planner.provider?.type === "string" && savedProviderTypeOptions.includes(planner.provider.type) ? planner.provider.type : savedProviderTypeOptions[0]);
+    setProviderRegion(typeof planner.provider?.region === "string" && planner.provider.region ? planner.provider.region : "Araraquara e região");
+    setProviderObjective(typeof planner.provider?.objective === "string" && savedProviderGoalOptions.includes(planner.provider.objective) ? planner.provider.objective : savedProviderGoalOptions[0]);
+    setProviderQuestion(typeof planner.provider?.question === "string" && savedProviderQuestionOptions.includes(planner.provider.question) ? planner.provider.question : savedProviderQuestionOptions[0]);
+    setFairProfileId(planner.fair?.profileId && fairClientProfiles.some((profile) => profile.id === planner.fair?.profileId) ? planner.fair.profileId : "neutral");
+    setFairClientName(typeof planner.fair?.clientName === "string" ? planner.fair.clientName : "");
+    setFairConsultantName(typeof planner.fair?.consultantName === "string" ? planner.fair.consultantName : "");
+    setFairInterest(typeof planner.fair?.interest === "string" ? planner.fair.interest : "");
+    setFairChannel(planner.fair?.channel === "Áudio" ? "Áudio" : "WhatsApp");
+    setFairTone(planner.fair?.tone === "direct" || planner.fair?.tone === "persuasive" ? planner.fair.tone : "welcoming");
+    const savedFairEventDate = typeof planner.fair?.eventDate === "string" ? planner.fair.eventDate.trim() : "";
+    const savedFairEventTime = typeof planner.fair?.eventTime === "string" ? planner.fair.eventTime.trim() : "";
+    const savedFairDiscount = typeof planner.fair?.discount === "string" ? planner.fair.discount.trim() : "";
+    const isLegacyFairCampaign = savedFairEventDate === "sábado, 29/08"
+      && savedFairEventTime === "das 9h às 17h"
+      && savedFairDiscount === "até 60% OFF";
+    setFairEventDate(isLegacyFairCampaign ? "" : savedFairEventDate);
+    setFairEventTime(isLegacyFairCampaign ? "" : savedFairEventTime);
+    setFairCity(typeof planner.fair?.city === "string" && planner.fair.city ? planner.fair.city : "Araraquara");
+    setFairDiscount(isLegacyFairCampaign ? "" : savedFairDiscount);
+    setFairEmojiMode(fairEmojiModes.some((mode) => mode.id === planner.fair?.emojiMode)
+      ? planner.fair?.emojiMode as FairEmojiMode
+      : planner.fair?.includeEmojis === false ? "none" : "mixed");
+  }, []);
+
+  const applyStoredResume = useCallback((resume: unknown, restoreNavigation = true) => {
+    if (resume && typeof resume === "object" && !Array.isArray(resume)) {
+      const saved = resume as Record<string, unknown>;
+      if (restoreNavigation && typeof saved.section === "string" && sections.some((item) => item.id === saved.section)) setSection(saved.section as Section);
+      if (restoreNavigation && typeof saved.brand === "string" && Object.hasOwn(brandData, saved.brand)) setBrand(saved.brand as BrandId);
+      if (restoreNavigation && (saved.messageView === "preview" || saved.messageView === "examples")) setMessageView(saved.messageView);
+      if (restoreNavigation && (saved.fairView === "preview" || saved.fairView === "examples")) setFairView(saved.fairView);
+      if (Number.isInteger(saved.salesStep) && Number(saved.salesStep) >= 0 && Number(saved.salesStep) < salesSteps.length) setActiveSalesStep(Number(saved.salesStep));
+      if (Number.isInteger(saved.timingStep) && Number(saved.timingStep) >= 0 && Number(saved.timingStep) < timingSteps.length) setActiveTimingStep(Number(saved.timingStep));
+      if (Number.isInteger(saved.trainingScenario) && Number(saved.trainingScenario) >= 0 && Number(saved.trainingScenario) < trainingScenarios.length) setActiveTrainingScenario(Number(saved.trainingScenario));
+      if (Number.isInteger(saved.factoryWizardStep) && Number(saved.factoryWizardStep) >= 0 && Number(saved.factoryWizardStep) < factoryWizardSteps.length) setFactoryWizardStep(Number(saved.factoryWizardStep));
+      if (saved.factoryWizardDraft && typeof saved.factoryWizardDraft === "object" && !Array.isArray(saved.factoryWizardDraft)) {
+        const draft = saved.factoryWizardDraft as Record<string, unknown>;
+        setFactoryWizardDraft(Object.fromEntries(factoryWizardSteps.map(({ key }) => [key, typeof draft[key] === "string" ? draft[key].slice(0, 300) : ""])) as Record<FactoryWizardField, string>);
+      }
+      if (saved.trainingStarted === true && Array.isArray(saved.trainingMessages)) {
+        const messages = saved.trainingMessages
+          .filter((item): item is { role: "customer" | "seller"; text: string } => item && typeof item === "object" && (item.role === "customer" || item.role === "seller") && typeof item.text === "string")
+          .slice(-24)
+          .map((item) => ({ role: item.role, text: item.text.slice(0, 3000) }));
+        setTrainingMessages(messages);
+        setTrainingStarted(messages.length > 0);
+      } else if (!restoreNavigation) {
+        setTrainingMessages([]);
+        setTrainingStarted(false);
+      }
+      setTrainingInput(typeof saved.trainingInput === "string" ? saved.trainingInput.slice(0, 3000) : "");
+    }
   }, []);
 
   useEffect(() => {
@@ -2785,14 +2100,18 @@ export default function Home() {
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       let state: PersistedGuideState | null = null;
+      let loadedProgress: ReturnType<typeof normalizeClientProgress> | null = null;
       let usingLocalBackup = false;
       try {
         const response = await apiFetch("/api/data", { cache: "no-store" });
-        const payload = await readResponseJson<{ state?: unknown; revision?: unknown; error?: string }>(response);
+        const payload = await readResponseJson<{ state?: unknown; revision?: unknown; clientState?: unknown; error?: string }>(response);
+        if (cancelled) return;
         if (!response.ok) {
           if (response.status === 401) {
             if (!cancelled) {
               setAuthError("Sua sessão expirou. Entre novamente para continuar.");
+              resetEmployeeWorkspace();
+              setIsAdmin(false);
               setAuthUser(null);
             }
             return;
@@ -2804,13 +2123,33 @@ export default function Home() {
         if (payload.state && typeof payload.state === "object" && !Array.isArray(payload.state)) {
           state = payload.state as PersistedGuideState;
         }
-        const localPending = readLocalPendingState(authUserId);
-        if (localPending) {
+        const backup = readLocalPendingState(authUserId);
+        if (backup.status === "damaged") {
+          setDamagedPendingBackup({ userId: authUserId, raw: backup.raw });
+          throw new Error("Um rascunho deste aparelho precisa ser recuperado. Guarde uma cópia para abrir os dados já salvos.");
+        }
+        setDamagedPendingBackup(null);
+        if (backup.status === "valid") {
+          const localPending = backup.pending;
           state = localPending.state;
           revisionRef.current = localPending.baseRevision;
           usingLocalBackup = true;
+          if (IS_SHARED_API && localPending.clientState) {
+            loadedProgress = normalizeClientProgress(localPending.clientState);
+            applyClientProgress(authUserId, loadedProgress, undefined, { scope: "shared" });
+          }
         } else {
-          clearScopedLocalState(authUserId);
+          // An unreadable browser store is not proof that no draft exists.
+          if (backup.status === "absent") clearScopedLocalState(authUserId);
+          if (IS_SHARED_API && payload.clientState) {
+            loadedProgress = normalizeClientProgress(payload.clientState);
+            applyClientProgress(authUserId, loadedProgress, undefined, { scope: "shared" });
+          }
+        }
+        if (IS_SHARED_API) {
+          progressStateRef.current = loadedProgress ?? { schemaVersion: 1 };
+          progressSnapshotRef.current = JSON.stringify(progressStateRef.current);
+          if (state) void keepLocalWorkspace(authUserId, { state, clientState: progressStateRef.current, revision: revisionRef.current });
         }
       } catch (error) {
         if (!cancelled) {
@@ -2821,119 +2160,15 @@ export default function Home() {
         return;
       }
       if (cancelled) return;
+      try { setConflictDraftAvailable(localStorage.getItem(scopedStorageKey(authUserId, "conflict-draft-v1")) !== null); } catch { /* Recovery remains optional when local storage is blocked. */ }
 
-      const savedSales = Array.isArray(state?.sales) ? state.sales : [];
-      const savedTiming = Array.isArray(state?.timing) ? state.timing : [];
-      const savedFollowUps = Array.isArray(state?.followups) ? state.followups : null;
-      const savedChecks = Array.isArray(state?.checks) ? state.checks : [];
-      const savedMetrics = state?.metrics;
-      const savedTraining = state?.training;
-      const savedMessages = state?.messages;
-      const savedFactory = state?.factory;
-      const savedDrawerChecks = state?.drawerChecks;
-
-      setDoneSales(savedSales.filter((item): item is string => typeof item === "string"));
-      setDoneTiming(savedTiming.filter((item): item is string => typeof item === "string"));
-      setFollowUps(Array.isArray(savedFollowUps) ? normalizeFollowUps(savedFollowUps) : []);
-      setDailyDone(savedChecks.filter((item): item is string => typeof item === "string"));
-      setMetrics(savedMetrics && typeof savedMetrics === "object" ? normalizeMetrics(savedMetrics) : { ...defaultMetrics });
-      if (savedTraining && typeof savedTraining === "object") {
-        const training = savedTraining as { rounds?: unknown; sessions?: unknown; best?: unknown; scenarios?: unknown; scoreHistory?: unknown; skillHistory?: unknown; scenarioStats?: unknown; lastPracticedAt?: unknown };
-        setTrainingStats({
-          rounds: Math.max(0, Math.round(Number(training.rounds ?? training.sessions) || 0)),
-          best: clampTrainingScore(Number(training.best)),
-          scenarios: Array.isArray(training.scenarios) ? training.scenarios.filter((item): item is string => typeof item === "string") : [],
-          scoreHistory: Array.isArray(training.scoreHistory)
-            ? training.scoreHistory.filter((item): item is number => typeof item === "number" && Number.isFinite(item)).map((item) => Math.max(0, Math.min(10, Math.round(item)))).slice(-120)
-            : [],
-          skillHistory: Array.isArray(training.skillHistory)
-            ? training.skillHistory.filter(isTrainingRecord).map((item) => normalizeSkillScores(item)).slice(-120)
-            : [],
-          scenarioStats: normalizeScenarioStats(training.scenarioStats),
-          lastPracticedAt: typeof training.lastPracticedAt === "string" ? training.lastPracticedAt.slice(0, 40) : null,
-        });
-      } else setTrainingStats(emptyTrainingStats());
-      setFactoryItems(savedFactory ? normalizeFactoryState(savedFactory) : []);
-      if (savedDrawerChecks && typeof savedDrawerChecks === "object" && !Array.isArray(savedDrawerChecks)) {
-        const normalizedChecks: Record<string, string[]> = {};
-        for (const [itemId, checks] of Object.entries(savedDrawerChecks).slice(0, 240)) {
-          if (Array.isArray(checks) && !["__proto__", "prototype", "constructor"].includes(itemId)) {
-            normalizedChecks[itemId] = checks.filter((item): item is string => typeof item === "string").slice(0, 40);
-          }
-        }
-        setDrawerChecks(normalizedChecks);
-      } else setDrawerChecks({});
-      const planner = savedMessages && typeof savedMessages === "object" && !Array.isArray(savedMessages)
-        ? savedMessages as Partial<{
-          name: string;
-          line: string;
-          environment: string;
-          objective: string;
-          question: string;
-          channel: QuickMessageChannel;
-          tone: QuickMessageTone;
-          proof: { company?: boolean; quality?: boolean; guarantee?: boolean };
-          audience: QuickMessageAudience;
-          provider: {
-            profile?: ProviderPresentationProfile;
-            name?: string;
-            type?: string;
-            region?: string;
-            objective?: string;
-            question?: string;
-          };
-          fair: {
-            profileId?: FairProfileId;
-            clientName?: string;
-            consultantName?: string;
-            interest?: string;
-            channel?: QuickMessageChannel;
-            tone?: FairTone;
-            eventDate?: string;
-            eventTime?: string;
-            city?: string;
-            discount?: string;
-            emojiMode?: FairEmojiMode;
-            includeEmojis?: boolean;
-          };
-        }>
-        : {};
-      setMessageAudience(planner.audience === "Prestador" ? "Prestador" : "Cliente");
-      setMessageName(typeof planner.name === "string" ? planner.name : "");
-      setMessageLine(typeof planner.line === "string" && planner.line ? planner.line : "Kit porta pronta");
-      setMessageEnvironment(typeof planner.environment === "string" ? planner.environment : "");
-      setMessageObjective(typeof planner.objective === "string" && planner.objective ? planner.objective : "apresentar uma opção de qualidade");
-      setMessageQuestion(typeof planner.question === "string" ? planner.question : "");
-      setMessageChannel(planner.channel === "Áudio" ? "Áudio" : "WhatsApp");
-      setMessageTone(planner.tone === "Direto" || planner.tone === "Próximo" ? planner.tone : "Consultivo");
-      setMessageProof({
-        company: planner.proof?.company !== false,
-        quality: planner.proof?.quality !== false,
-        guarantee: planner.proof?.guarantee !== false,
-      });
-      const savedProviderProfile: ProviderPresentationProfile = planner.provider?.profile === "Empresa" ? "Empresa" : "Prestador de Serviço";
-      const savedProviderTypeOptions = savedProviderProfile === "Empresa" ? providerCompanyTypeOptions : providerTypeOptions;
-      const savedProviderGoalOptions = savedProviderProfile === "Empresa" ? providerCompanyGoalOptions : providerGoalOptions;
-      const savedProviderQuestionOptions = savedProviderProfile === "Empresa" ? providerCompanyQuestionOptions : providerQuestionOptions;
-      setProviderProfile(savedProviderProfile);
-      setProviderName(typeof planner.provider?.name === "string" ? planner.provider.name : "");
-      setProviderType(typeof planner.provider?.type === "string" && savedProviderTypeOptions.includes(planner.provider.type) ? planner.provider.type : savedProviderTypeOptions[0]);
-      setProviderRegion(typeof planner.provider?.region === "string" && planner.provider.region ? planner.provider.region : "Araraquara e região");
-      setProviderObjective(typeof planner.provider?.objective === "string" && savedProviderGoalOptions.includes(planner.provider.objective) ? planner.provider.objective : savedProviderGoalOptions[0]);
-      setProviderQuestion(typeof planner.provider?.question === "string" && savedProviderQuestionOptions.includes(planner.provider.question) ? planner.provider.question : savedProviderQuestionOptions[0]);
-      setFairProfileId(planner.fair?.profileId && fairClientProfiles.some((profile) => profile.id === planner.fair?.profileId) ? planner.fair.profileId : "neutral");
-      setFairClientName(typeof planner.fair?.clientName === "string" ? planner.fair.clientName : "");
-      setFairConsultantName(typeof planner.fair?.consultantName === "string" ? planner.fair.consultantName : "");
-      setFairInterest(typeof planner.fair?.interest === "string" ? planner.fair.interest : "");
-      setFairChannel(planner.fair?.channel === "Áudio" ? "Áudio" : "WhatsApp");
-      setFairTone(planner.fair?.tone === "direct" || planner.fair?.tone === "persuasive" ? planner.fair.tone : "welcoming");
-      setFairEventDate(typeof planner.fair?.eventDate === "string" && planner.fair.eventDate ? planner.fair.eventDate : "sábado, 29/08");
-      setFairEventTime(typeof planner.fair?.eventTime === "string" && planner.fair.eventTime ? planner.fair.eventTime : "das 9h às 17h");
-      setFairCity(typeof planner.fair?.city === "string" && planner.fair.city ? planner.fair.city : "Araraquara");
-      setFairDiscount(typeof planner.fair?.discount === "string" && planner.fair.discount ? planner.fair.discount : "até 60% OFF");
-      setFairEmojiMode(fairEmojiModes.some((mode) => mode.id === planner.fair?.emojiMode)
-        ? planner.fair?.emojiMode as FairEmojiMode
-        : planner.fair?.includeEmojis === false ? "none" : "mixed");
+      applyStoredWorkspace(state);
+      if (IS_GITHUB_PAGES) {
+        try {
+          const resume = loadedProgress?.resume ?? safelyParseJson(localStorage.getItem(scopedStorageKey(authUserId, "resume-v1")));
+          applyStoredResume(resume);
+        } catch { /* O guia continua acessível quando o navegador bloqueia o armazenamento. */ }
+      }
       setSaveStatus(usingLocalBackup ? (navigator.onLine ? "saving" : "offline") : "saved");
       setToday(formatToday());
       skipNextAutosaveRef.current = !usingLocalBackup;
@@ -2944,7 +2179,66 @@ export default function Home() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [authUserId, dataLoadAttempt]);
+  }, [authUserId, dataLoadAttempt, resetEmployeeWorkspace, applyStoredWorkspace, applyStoredResume]);
+
+  useEffect(() => {
+    if (!IS_SHARED_API || !workspaceAccess || !authUserId || !dataLoaded || !hydrated) return;
+    let running = false;
+    const controller = new AbortController();
+    const epoch = sessionEpochRef.current;
+    const isEditing = () => document.activeElement instanceof HTMLElement
+      && (document.activeElement.matches("input, textarea, select") || document.activeElement.isContentEditable);
+    const hasPendingChanges = () => Boolean(pendingStateRef.current || flushLoopRef.current || saveTimerRef.current !== null
+      || ["saving", "conflict", "error", "offline"].includes(saveStatus));
+    const refresh = async () => {
+      if (running || document.visibilityState === "hidden" || hasPendingChanges() || isEditing()) return;
+      running = true;
+      const revision = revisionRef.current;
+      const editVersion = workspaceEditVersionRef.current;
+      const progressSnapshot = progressSnapshotRef.current;
+      try {
+        // The shared client scopes this read to the selected employee while
+        // retaining the original panel session and its authorization.
+        const response = await apiFetch("/api/data", { cache: "no-store", signal: controller.signal });
+        const payload = await readResponseJson<{ state?: unknown; clientState?: unknown; revision?: unknown; error?: string }>(response);
+        if (controller.signal.aborted || epoch !== sessionEpochRef.current) return;
+        if (!response.ok) throw new Error(payload.error || "Não foi possível receber as atualizações deste perfil.");
+        if (revision !== revisionRef.current || editVersion !== workspaceEditVersionRef.current
+          || progressSnapshot !== progressSnapshotRef.current || hasPendingChanges() || isEditing()) return;
+        const nextRevision = typeof payload.revision === "string" ? payload.revision : null;
+        if (nextRevision === revision) { setWorkspaceSyncNotice(""); return; }
+        const state = payload.state && typeof payload.state === "object" && !Array.isArray(payload.state)
+          ? payload.state as PersistedGuideState : null;
+        const progress = normalizeClientProgress(payload.clientState ?? { schemaVersion: 1 });
+        const catalogsChanged = JSON.stringify(progress.brands) !== JSON.stringify(progressStateRef.current.brands);
+        applyClientProgress(authUserId, progress, undefined, { scope: "shared" });
+        progressStateRef.current = progress;
+        progressSnapshotRef.current = JSON.stringify(progress);
+        revisionRef.current = nextRevision;
+        // A received snapshot is a read: it must never be sent back as a new
+        // employee edit or disturb the page the reviewer chose to inspect.
+        skipNextAutosaveRef.current = true;
+        applyStoredWorkspace(state);
+        applyStoredResume(progress.resume, false);
+        if (catalogsChanged) setCatalogSyncVersion(version => version + 1);
+        if (state) void keepLocalWorkspace(authUserId, { state, clientState: progress, revision: nextRevision });
+        setWorkspaceSyncNotice("");
+        setLastSavedAt(new Date());
+      } catch (error) {
+        if (!controller.signal.aborted && epoch === sessionEpochRef.current) setWorkspaceSyncNotice(error instanceof Error ? error.message : "Não foi possível receber as atualizações deste perfil.");
+      } finally { running = false; }
+    };
+    const timer = window.setInterval(() => { void refresh(); }, 15_000);
+    const visible = () => { void refresh(); };
+    window.addEventListener("focus", visible);
+    window.addEventListener("online", visible);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      controller.abort(); window.clearInterval(timer);
+      window.removeEventListener("focus", visible); window.removeEventListener("online", visible);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [workspaceAccess, authUserId, dataLoaded, hydrated, saveStatus, applyStoredWorkspace, applyStoredResume]);
 
   useEffect(() => {
     const browserWindow = window as typeof window & {
@@ -2974,26 +2268,6 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (authUserId) return;
-    voiceCaptureAttemptRef.current += 1;
-    trainingRequestRef.current?.controller.abort();
-    trainingRequestRef.current = null;
-    speechRecognitionRef.current?.abort();
-    speechRecognitionRef.current = null;
-    const recorder = mediaRecorderRef.current;
-    if (recorder && recorder.state !== "inactive") recorder.stop();
-    mediaRecorderRef.current = null;
-    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
-    mediaStreamRef.current = null;
-    const stateTimer = window.setTimeout(() => {
-      setVoiceCapturePending(false);
-      setTrainingBusy(false);
-      setIsRecording(false);
-    }, 0);
-    return () => window.clearTimeout(stateTimer);
-  }, [authUserId]);
-
-  useEffect(() => {
     if (!isRecording) return;
     const timer = window.setInterval(() => setVoiceSeconds((current) => current + 1), 1000);
     return () => window.clearInterval(timer);
@@ -3012,6 +2286,7 @@ export default function Home() {
       sales: doneSales,
       timing: doneTiming,
       followups: followUps,
+      marketingDaily,
       checks: dailyDone,
       metrics,
       training: trainingStats,
@@ -3056,6 +2331,7 @@ export default function Home() {
       skipNextAutosaveRef.current = false;
       return;
     }
+    workspaceEditVersionRef.current += 1;
 
     const localEntries: [keyof typeof STORAGE, unknown][] = [
       ["sales", state.sales],
@@ -3072,8 +2348,15 @@ export default function Home() {
     const baseRevision = pendingStateRef.current?.userId === authUser.id
       ? pendingStateRef.current.baseRevision
       : revisionRef.current;
-    pendingStateRef.current = { userId: authUser.id, state, baseRevision };
-    writeLocalPendingState(authUser.id, { state, baseRevision, updatedAt: new Date().toISOString() });
+    let clientState: ReturnType<typeof normalizeClientProgress> | undefined;
+    if (IS_SHARED_API) {
+      // Oversized or damaged lesson storage cannot block business records.
+      // The API preserves progress whenever this field is omitted.
+      try { clientState = normalizeClientProgress(progressStateRef.current); } catch { /* Retain previous server progress. */ }
+    }
+    pendingStateRef.current = { userId: authUser.id, state, baseRevision, ...(clientState ? { clientState } : {}) };
+    writeLocalPendingState(authUser.id, { state, baseRevision, updatedAt: new Date().toISOString(), ...(clientState ? { clientState } : {}) });
+    if (IS_SHARED_API) void keepLocalWorkspace(authUser.id, { state, clientState, revision: baseRevision });
 
     const timer = window.setTimeout(() => {
       if (saveTimerRef.current === timer) saveTimerRef.current = null;
@@ -3084,10 +2367,81 @@ export default function Home() {
       window.clearTimeout(timer);
       if (saveTimerRef.current === timer) saveTimerRef.current = null;
     };
-  }, [authUser, dailyDone, dataLoaded, doneSales, doneTiming, drawerChecks, factoryItems, fairChannel, fairCity, fairClientName, fairConsultantName, fairDiscount, fairEmojiMode, fairEventDate, fairEventTime, fairInterest, fairProfileId, fairTone, flushPendingState, followUps, hydrated, messageAudience, messageChannel, messageEnvironment, messageLine, messageName, messageObjective, messageProof, messageQuestion, messageTone, metrics, providerName, providerObjective, providerProfile, providerQuestion, providerRegion, providerType, trainingStats]);
+  }, [authUser, clientProgressVersion, dailyDone, dataLoaded, doneSales, doneTiming, drawerChecks, factoryItems, fairChannel, fairCity, fairClientName, fairConsultantName, fairDiscount, fairEmojiMode, fairEventDate, fairEventTime, fairInterest, fairProfileId, fairTone, flushPendingState, followUps, hydrated, marketingDaily, messageAudience, messageChannel, messageEnvironment, messageLine, messageName, messageObjective, messageProof, messageQuestion, messageTone, metrics, providerName, providerObjective, providerProfile, providerQuestion, providerRegion, providerType, trainingStats]);
 
   useEffect(() => {
-    if (!authUserId) return;
+    if (!IS_GITHUB_PAGES || !authUserId || !hydrated || !dataLoaded || workspaceAccess) return;
+    const resume = {
+      section, brand, messageView, fairView, salesStep: activeSalesStep, timingStep: activeTimingStep, trainingScenario: activeTrainingScenario,
+      factoryWizardStep, factoryWizardDraft,
+      trainingStarted, trainingMessages: trainingMessages.map(({ role, text }) => ({ role, text })).slice(-24), trainingInput,
+    };
+    if (IS_SHARED_API) {
+      try {
+        applyClientProgress(authUserId, { schemaVersion: 1, resume }, undefined, { scope: "shared" });
+        window.dispatchEvent(new CustomEvent(CLIENT_PROGRESS_EVENT, { detail: { userId: authUserId, resume } }));
+      } catch { /* Preserve oversized local notes and keep business records available. */ }
+    } else writeScopedLocalState(authUserId, "resume-v1", resume);
+  }, [authUserId, hydrated, dataLoaded, workspaceAccess, section, brand, messageView, fairView, activeSalesStep, activeTimingStep, activeTrainingScenario, factoryWizardStep, factoryWizardDraft, trainingStarted, trainingMessages, trainingInput]);
+
+  useEffect(() => {
+    if (!IS_SHARED_API || !authUserId || workspaceAccess || !dataLoaded) return;
+    let recentInteraction = Date.now();
+    let inFlight = false;
+    const interacted = () => { recentInteraction = Date.now(); };
+    const touch = async () => {
+      if (document.visibilityState === "hidden" || Date.now() - recentInteraction > 120_000 || inFlight || !navigator.onLine) return;
+      inFlight = true;
+      try { await apiFetch("/api/activity", { method: "POST" }); } catch { /* Business data keeps its independent retry queue. */ }
+      finally { inFlight = false; }
+    };
+    const visible = () => { if (document.visibilityState !== "hidden") { interacted(); void touch(); } };
+    const timer = window.setInterval(() => { void touch(); }, 60_000);
+    const initial = window.setTimeout(() => { void touch(); }, 0);
+    window.addEventListener("pointerdown", interacted, { passive: true });
+    window.addEventListener("keydown", interacted);
+    window.addEventListener("focus", visible);
+    window.addEventListener("online", visible);
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      window.clearInterval(timer); window.clearTimeout(initial);
+      window.removeEventListener("pointerdown", interacted); window.removeEventListener("keydown", interacted);
+      window.removeEventListener("focus", visible); window.removeEventListener("online", visible);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [authUserId, workspaceAccess, dataLoaded]);
+
+  useEffect(() => {
+    if (!IS_SHARED_API || !authUserId) return;
+    const detectChange = (event: Event) => {
+      if (event instanceof CustomEvent && event.detail?.userId !== authUserId) return;
+      try {
+        const previous = progressStateRef.current;
+        let stored: ReturnType<typeof normalizeClientProgress> = { schemaVersion: 1 };
+        try { stored = collectClientProgress(authUserId, undefined, { scope: "shared" }); } catch { /* Do not drop valid server progress. */ }
+        let candidate = mergeClientProgress(previous, stored);
+        if (event instanceof CustomEvent) {
+          const detail = event.detail;
+          if (detail.resume) candidate = mergeClientProgress(candidate, { schemaVersion: 1, resume: detail.resume });
+          else if (typeof detail.brand === "string" && ["learning", "studySheet", "view"].includes(detail.field)) {
+            candidate = mergeClientProgress(candidate, { schemaVersion: 1, brands: { [detail.brand]: { [detail.field]: detail.value } } });
+          }
+        }
+        const next = normalizeClientProgress(candidate);
+        const snapshot = JSON.stringify(next);
+        if (snapshot !== progressSnapshotRef.current) {
+          progressStateRef.current = next;
+          progressSnapshotRef.current = snapshot;
+          setClientProgressVersion((version) => version + 1);
+        }
+      } catch { /* A damaged or oversized local record never replaces server progress. */ }
+    };
+    window.addEventListener(CLIENT_PROGRESS_EVENT, detectChange);
+    return () => window.removeEventListener(CLIENT_PROGRESS_EVENT, detectChange);
+  }, [authUserId]);
+
+  useEffect(() => {
+    if (IS_GITHUB_PAGES || !authUserId) return;
     const flushOnPageHide = () => {
       const pending = pendingStateRef.current;
       if (!pending || pending.userId !== authUserId) return;
@@ -3173,11 +2527,10 @@ export default function Home() {
   );
   const families = useMemo(() => ["Todas", ...Array.from(new Set(catalogItems.filter((item) => item.brand === brand).map((item) => item.family)))], [brand]);
   const filteredCatalog = useMemo(() => {
-    const term = catalogSearch.trim().toLowerCase();
     return catalogItems.filter((item) => {
       const matchesBrand = item.brand === brand;
       const matchesFamily = catalogFamily === "Todas" || item.family === catalogFamily;
-      const matchesTerm = !term || `${item.title} ${item.family} ${item.code || ""} ${item.spec}`.toLowerCase().includes(term);
+      const matchesTerm = catalogMatchesSearch(item, catalogSearch);
       return matchesBrand && matchesFamily && matchesTerm;
     });
   }, [brand, catalogFamily, catalogSearch]);
@@ -3230,13 +2583,13 @@ export default function Home() {
   const saveStatusLabel = saveStatus === "saving"
     ? "Salvando…"
     : saveStatus === "conflict"
-      ? "Outra aba alterou estes dados"
+      ? "Outra sessão atualizou estes dados"
     : saveStatus === "offline"
-      ? "Offline · envio pendente"
+      ? LOCAL_STORAGE_MODE ? "Salvamento local pendente" : "Offline · envio pendente"
       : saveStatus === "error"
-        ? "Sincronização pendente"
+        ? LOCAL_STORAGE_MODE ? "Salvamento local pendente" : "Sincronização pendente"
         : saveStatus === "saved"
-          ? lastSavedAt ? `Salvo às ${lastSavedAt.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}` : "Dados sincronizados"
+          ? lastSavedAt ? `${LOCAL_STORAGE_MODE ? "Salvo neste aparelho" : "Salvo"} às ${lastSavedAt.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}` : LOCAL_STORAGE_MODE ? "Salvo neste aparelho" : "Dados sincronizados"
           : "Preparando dados";
   const providerTypeChoices = providerProfile === "Empresa" ? providerCompanyTypeOptions : providerTypeOptions;
   const providerGoalChoices = providerProfile === "Empresa" ? providerCompanyGoalOptions : providerGoalOptions;
@@ -3283,6 +2636,11 @@ export default function Home() {
     pending.push("modelo exato, composição e condição");
     return pending;
   }, [messageAudience, messageEnvironment, messageQuestion, providerProfile, providerQuestion, providerRegion, providerType]);
+  const fairDetailsReady = Boolean(fairEventDate.trim() && fairEventTime.trim() && fairCity.trim() && fairDiscount.trim());
+  const fairIncompleteMessage = "Preencha data, horário, cidade e condição do Feirão para gerar o convite.";
+  const [fairWeekday, ...fairDateParts] = fairEventDate.trim().split(",");
+  const fairDateLabel = fairDateParts.length ? fairDateParts.join(",").trim() : fairWeekday || "—";
+  const fairWeekdayLabel = fairDateParts.length ? fairWeekday : "Data";
   const fairMessageInput = useMemo(() => ({
     profileId: fairProfileId,
     clientName: fairClientName,
@@ -3297,13 +2655,17 @@ export default function Home() {
     emojiMode: fairEmojiMode,
     variation: fairVariation,
   }), [authUser?.displayName, fairChannel, fairCity, fairClientName, fairConsultantName, fairDiscount, fairEmojiMode, fairEventDate, fairEventTime, fairInterest, fairProfileId, fairTone, fairVariation]);
-  const fairMessage = useMemo(() => buildFairMessage(fairMessageInput), [fairMessageInput]);
+  const fairMessage = useMemo(() => fairDetailsReady ? buildFairMessage(fairMessageInput) : fairIncompleteMessage, [fairDetailsReady, fairIncompleteMessage, fairMessageInput]);
   const fairProfileMessages = useMemo(() => fairClientProfiles.map((profile) => ({
     ...profile,
-    message: buildFairMessage({ ...fairMessageInput, profileId: profile.id }),
-  })), [fairMessageInput]);
+    message: fairDetailsReady ? buildFairMessage({ ...fairMessageInput, profileId: profile.id }) : fairIncompleteMessage,
+  })), [fairDetailsReady, fairIncompleteMessage, fairMessageInput]);
 
   function randomizeFairMessage() {
+    if (!fairDetailsReady) {
+      showToast(fairIncompleteMessage, "error");
+      return;
+    }
     const randomValues = new Uint32Array(1);
     window.crypto.getRandomValues(randomValues);
     window.speechSynthesis?.cancel();
@@ -3359,7 +2721,7 @@ export default function Home() {
 
     setProfileBusy(true);
     try {
-      if (!(await flushPendingState())) throw new Error("Sincronize as alterações pendentes antes de atualizar o perfil.");
+      if (!(await flushPendingState())) throw new Error(LOCAL_STORAGE_MODE ? "Salve as alterações pendentes antes de atualizar o perfil." : "Sincronize as alterações pendentes antes de atualizar o perfil.");
       const response = await apiFetch("/api/auth/profile", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -3391,93 +2753,185 @@ export default function Home() {
     }
   }
 
-  function resetEmployeeWorkspace() {
-    cancelTrainingRequest();
-    cancelPendingVoiceCapture();
-    if (isRecording) stopVoiceCapture();
-    window.speechSynthesis?.cancel();
-    if (voicePreviewUrl) discardVoiceDraft();
-    setDoneSales([]);
-    setDoneTiming([]);
-    setFollowUps(defaultFollowUps);
-    setDailyDone([]);
-    setMetrics(defaultMetrics);
-    setTrainingStats(emptyTrainingStats());
-    setFactoryItems(defaultFactoryItems);
-    setDrawerChecks({});
-    setMessageName("");
-    setMessageLine("Kit porta pronta");
-    setMessageEnvironment("");
-    setMessageObjective("apresentar uma opção de qualidade");
-    setMessageQuestion("");
-    setMessageChannel("WhatsApp");
-    setMessageTone("Consultivo");
-    setMessageProof({ company: true, quality: true, guarantee: true });
-    setTrainingMessages([]);
-    setTrainingFeedback(null);
-    setTrainingStarted(false);
-    setTrainingInputMode("voice");
-    setTrainingLevelFilter("Todos");
-    setTrainingInput("");
-    setVoiceTranscript("");
-    setVoiceInterim("");
-    setVoiceSeconds(0);
-    setVoiceStatus("Pronto para treinar por áudio");
-    setSpeakingMessageId(null);
-    setNewClient("");
-    setNewNext("");
-    setNewStatus("Aguardando retorno");
-    setNewPriority("Média");
-    setFilterStatus("Todos");
-    setFactoryWizardStep(0);
-    setFactoryWizardDraft(blankFactoryWizard());
-    setEditingFactoryItemId(null);
-    setSelectedCatalog(null);
-    setCatalogSearch("");
-    setCatalogFamily("Todas");
-    setBrand("dalcomad");
-    setActiveSalesStep(0);
-    setActiveTrainingScenario(0);
-    setActiveTimingStep(0);
-    setSaveStatus("idle");
-    setLastSavedAt(null);
-    revisionRef.current = null;
+  function downloadConflictDraft() {
+    if (!authUserId) return;
+    try {
+      const raw = localStorage.getItem(scopedStorageKey(authUserId, "conflict-draft-v1"));
+      if (!raw || !safelyParseJson(raw)) throw new Error("O rascunho salvo não está disponível neste aparelho.");
+      const href = URL.createObjectURL(new Blob([raw], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = `mult-portas-rascunho-${authUserId}.json`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "Não foi possível abrir o rascunho.", "error");
+    }
+  }
+
+  function downloadDamagedPendingBackup() {
+    if (!authUserId || damagedPendingBackup?.userId !== authUserId) return;
+    const href = URL.createObjectURL(new Blob([damagedPendingBackup.raw], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = href;
+    link.download = `mult-portas-rascunho-recuperacao-${authUserId}.json`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+  }
+
+  function archivePendingBackupAndReload() {
+    if (!authUserId || damagedPendingBackup?.userId !== authUserId) return;
+    try {
+      archiveDamagedPendingBackup(localStorage, scopedStorageKey(authUserId, "pending-state-v1"), scopedStorageKey(authUserId, "damaged-pending-archive-v1"), damagedPendingBackup.raw);
+      setDamagedPendingBackup(null);
+      setDataLoadAttempt((attempt) => attempt + 1);
+    } catch (error) {
+      setDataLoadError(error instanceof Error ? error.message : "Não foi possível guardar o rascunho. Os dados anteriores foram preservados.");
+    }
+  }
+
+  async function reloadAfterConflict() {
+    if (!authUserId || saveStatus !== "conflict") return;
+    const sessionEpoch = sessionEpochRef.current;
+    if (flushLoopRef.current) await flushLoopRef.current;
+    if (sessionEpochRef.current !== sessionEpoch) return;
+    const pending = pendingStateRef.current;
+    if (!pending || pending.userId !== authUserId) return;
+    try {
+      const key = scopedStorageKey(authUserId, "conflict-draft-v1");
+      const original = localStorage.getItem(key);
+      const previous = safelyParseJson(original);
+      if (original !== null && !Array.isArray(previous)) throw new Error("O rascunho anterior precisa ser preservado.");
+      const drafts = Array.isArray(previous) ? previous : [];
+      localStorage.setItem(key, JSON.stringify([...drafts, { capturedAt: new Date().toISOString(), ...pending }].slice(-8)));
+      localStorage.removeItem(scopedStorageKey(authUserId, "pending-state-v1"));
+    } catch {
+      showToast("Não foi possível guardar o rascunho neste aparelho. Seus dados continuam na tela.", "error");
+      return;
+    }
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+    pendingStateRef.current = null;
+    resetEmployeeWorkspace();
+    setDataLoadAttempt((attempt) => attempt + 1);
   }
 
   async function handleAuthSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAuthError("");
-    if (authMode === "register" && authForm.password !== authForm.confirmPassword) {
+    if ((authMode === "register" || authMode === "setup") && authForm.password !== authForm.confirmPassword) {
       setAuthError("As senhas não coincidem.");
       return;
     }
 
     setAuthBusy(true);
     try {
-      const endpoint = authMode === "register" ? "/api/auth/register" : "/api/auth/login";
-      const body = authMode === "register"
+      const endpoint = authMode === "setup" ? "/api/auth/admin/setup" : authMode === "register" ? "/api/auth/register" : "/api/auth/login";
+      const body = authMode === "setup" ? { password: authForm.password } : authMode === "register"
         ? { displayName: authForm.displayName, username: authForm.username, branch: authForm.branch, password: authForm.password }
         : { username: authForm.username, password: authForm.password };
-      const response = await apiFetch(endpoint, {
+      let response = await apiFetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      const data = await readResponseJson<{ user?: EmployeeUser; admin?: boolean; error?: string }>(response);
+      if (IS_SHARED_API && authMode === "login" && response.status === 401) {
+        const migrated = await migrateLegacyEmployeeLogin(apiFetch, { username: authForm.username, password: authForm.password });
+        if (migrated) response = migrated;
+      }
+      const data = await readResponseJson<{ user?: EmployeeUser; admin?: boolean; error?: string; migrationWarning?: string }>(response);
       if (!response.ok || (!data.user && data.admin !== true)) throw new Error(data.error || "Não foi possível concluir o acesso.");
+      if (IS_SHARED_API && authMode === "login" && data.user && data.admin !== true) {
+        const expectedSession = sessionStorage.getItem(SHARED_SESSION_KEY);
+        if (!expectedSession) throw new Error("O acesso não pôde ser confirmado nesta aba. Entre novamente.");
+        const sessionEpoch = sessionEpochRef.current;
+        const isCurrent = () => {
+          try { return sessionEpochRef.current === sessionEpoch && sessionStorage.getItem(SHARED_SESSION_KEY) === expectedSession; }
+          catch { return false; }
+        };
+        const recovery = await recoverLegacyEmployeeData(apiFetch, { user: data.user, username: authForm.username, password: authForm.password }, undefined, { isCurrent });
+        if (!isCurrent()) throw new Error("O acesso mudou durante a leitura. Entre novamente para abrir seus dados.");
+        if (recovery?.blockWorkspace) {
+          // A page refresh must also require recovery rather than opening and
+          // later saving an empty workspace over stranded legacy work.
+          try {
+            sessionStorage.setItem(SHARED_SESSION_KEY, JSON.stringify({ ...JSON.parse(expectedSession), legacyRecoveryRequired: true }));
+          } catch {
+            try { await apiFetch("/api/auth/logout", { method: "POST" }); }
+            finally { sessionStorage.removeItem(SHARED_SESSION_KEY); }
+          }
+          throw new Error(recovery.warning || "Os dados anteriores ainda precisam ser transferidos. Entre novamente para tentar concluir.");
+        }
+        if (recovery?.warning) data.migrationWarning = recovery.warning;
+      }
       pendingStateRef.current = null;
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
+      resetEmployeeWorkspace();
       setHydrated(false);
       setDataLoaded(false);
       setDataLoadError("");
       revisionRef.current = null;
       setIsAdmin(data.admin === true);
+      if (authMode === "setup") setSetupAvailable(false);
       setAuthUser(data.user ?? null);
       setAuthForm({ displayName: "", username: "", branch: "Araraquara", password: "", confirmPassword: "" });
       setSection("overview");
+      if (data.migrationWarning) showToast(data.migrationWarning, "info");
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : "Não foi possível concluir o acesso.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleOpenWorkspace(userId: number) {
+    setAuthError("");
+    const response = await apiFetch(`/api/admin/users/${userId}/access`, { method: "POST" });
+    const data = await readResponseJson<{ user?: EmployeeUser; admin?: boolean; workspaceAccess?: boolean; error?: string }>(response);
+    if (!response.ok || !data.user || data.user.id !== userId || data.admin !== false || data.workspaceAccess !== true) {
+      throw new Error(data.error || "Não foi possível abrir o espaço do funcionário.");
+    }
+    pendingStateRef.current = null;
+    if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = null;
+    resetEmployeeWorkspace();
+    setHydrated(false);
+    setDataLoaded(false);
+    setDataLoadError("");
+    revisionRef.current = null;
+    setProfileOpen(false);
+    setIsAdmin(false);
+    setWorkspaceAccess(true);
+    setAuthUser(data.user);
+    setSection("overview");
+  }
+
+  async function handleReturnToPanel() {
+    if (authBusy) return;
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      if (!(await flushPendingState())) throw new Error("Salve suas alterações antes de voltar ao painel. Seus registros foram mantidos nesta conta.");
+      const response = await apiFetch("/api/admin/access/end", { method: "POST" });
+      const data = await readResponseJson<{ admin?: boolean; workspaceAccess?: boolean; error?: string }>(response);
+      if (!response.ok || data.admin !== true || data.workspaceAccess !== false) throw new Error(data.error || "Não foi possível voltar ao painel.");
+      pendingStateRef.current = null;
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      resetEmployeeWorkspace();
+      setIsAdmin(true);
+      setAuthUser(null);
+      setProfileOpen(false);
+      setHydrated(false);
+      setDataLoaded(false);
+      setDataLoadError("");
+      revisionRef.current = null;
+      setSection("overview");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Não foi possível voltar ao painel.";
+      setAuthError(message);
+      showToast(message, "error");
     } finally {
       setAuthBusy(false);
     }
@@ -3488,7 +2942,9 @@ export default function Home() {
     setAuthError("");
     try {
       if (!(await flushPendingState())) {
-        throw new Error("Não foi possível sincronizar suas alterações. A saída foi cancelada para preservar seus dados.");
+        throw new Error(LOCAL_STORAGE_MODE
+          ? "Não foi possível salvar suas alterações neste aparelho. A saída foi cancelada para preservar seus dados."
+          : "Não foi possível sincronizar suas alterações. A saída foi cancelada para preservar seus dados.");
       }
       const response = await apiFetch("/api/auth/logout", { method: "POST" });
       const data = await readResponseJson<{ ok?: boolean; error?: string }>(response);
@@ -3575,17 +3031,18 @@ export default function Home() {
       mediaRecorderRef.current = recorder;
       voiceChunksRef.current = [];
       recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) voiceChunksRef.current.push(event.data);
+        if (voiceCaptureAttemptRef.current === attempt && event.data.size > 0) voiceChunksRef.current.push(event.data);
       };
       recorder.onstop = () => {
+        stream.getTracks().forEach((track) => track.stop());
+        if (mediaStreamRef.current === stream) mediaStreamRef.current = null;
+        if (voiceCaptureAttemptRef.current !== attempt) return;
         const blob = new Blob(voiceChunksRef.current, { type: recorder.mimeType || "audio/webm" });
         if (blob.size > 0) {
           const url = URL.createObjectURL(blob);
           voiceUrlsRef.current.push(url);
           setVoicePreviewUrl(url);
         }
-        mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
-        mediaStreamRef.current = null;
       };
       recorder.start();
       setVoiceCapturePending(false);
@@ -3602,6 +3059,7 @@ export default function Home() {
         recognition.continuous = true;
         recognition.interimResults = true;
         recognition.onresult = (event) => {
+          if (voiceCaptureAttemptRef.current !== attempt) return;
           const finalParts = [...voiceFinalPartsRef.current];
           const interimParts: string[] = [];
           for (let index = event.resultIndex; index < event.results.length; index += 1) {
@@ -3620,6 +3078,7 @@ export default function Home() {
           setVoiceStatus("Transcrevendo em tempo real...");
         };
         recognition.onerror = (event) => {
+          if (voiceCaptureAttemptRef.current !== attempt) return;
           if (event.error === "not-allowed" || event.error === "service-not-allowed") {
             setVoiceStatus("Permissão de voz não liberada; o áudio continua gravado e você pode digitar a transcrição.");
             showToast("Permita o microfone para transcrever sua fala", "error");
@@ -3628,7 +3087,9 @@ export default function Home() {
           }
         };
         recognition.onend = () => {
-          speechRecognitionRef.current = null;
+          if (voiceCaptureAttemptRef.current === attempt && speechRecognitionRef.current === recognition) {
+            speechRecognitionRef.current = null;
+          }
         };
         speechRecognitionRef.current = recognition;
         try {
@@ -3641,8 +3102,10 @@ export default function Home() {
       if (voiceCaptureAttemptRef.current !== attempt) return;
       mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
       mediaStreamRef.current = null;
+      setVoiceSupported(false);
+      setTrainingInputMode("text");
       setVoiceStatus("Não foi possível acessar o microfone. Verifique a permissão do navegador.");
-      showToast("Microfone não disponível neste dispositivo", "error");
+      showToast("Microfone não disponível; o modo texto foi ativado", "error");
     } finally {
       if (voiceCaptureAttemptRef.current === attempt) setVoiceCapturePending(false);
     }
@@ -3699,7 +3162,7 @@ export default function Home() {
     setTrainingMessages([{ role: "customer", text: scenario.opening }]);
     setTrainingFeedback(null);
     setTrainingInput("");
-    setTrainingInputMode("voice");
+    setTrainingInputMode(voiceSupported ? "voice" : "text");
     setVoiceTranscript("");
     setVoiceInterim("");
     setVoiceStatus("Pronto para treinar por áudio");
@@ -3707,6 +3170,7 @@ export default function Home() {
   }
 
   function selectTrainingInputMode(mode: "voice" | "text") {
+    if (mode === "voice" && !voiceSupported) return;
     cancelPendingVoiceCapture();
     if (isRecording) stopVoiceCapture();
     setTrainingInputMode(mode);
@@ -3770,9 +3234,22 @@ export default function Home() {
     setTrainingStarted(false);
   }
 
-  function cancelTrainingRequest() {
+  function cancelTrainingRequest(options: { restoreDraft?: boolean } = {}) {
     const activeRequest = trainingRequestRef.current;
-    if (activeRequest) activeRequest.controller.abort();
+    if (activeRequest) {
+      activeRequest.controller.abort();
+      if (options.restoreDraft) {
+        setTrainingMessages((current) => {
+          const lastMessage = current.at(-1);
+          return lastMessage?.role === "seller" && lastMessage.text === activeRequest.sellerMessage
+            ? current.slice(0, -1)
+            : current;
+        });
+        setTrainingInput(activeRequest.sellerMessage);
+        if (activeRequest.audioUrl) setVoicePreviewUrl(activeRequest.audioUrl);
+        setVoiceStatus("Resposta recuperada — envie quando voltar ao treino");
+      }
+    }
     trainingRequestRef.current = null;
     setTrainingBusy(false);
   }
@@ -3793,10 +3270,18 @@ export default function Home() {
     const requestId = trainingRequestIdRef.current + 1;
     trainingRequestIdRef.current = requestId;
     const requestController = new AbortController();
-    trainingRequestRef.current = { id: requestId, controller: requestController };
+    trainingRequestRef.current = { id: requestId, controller: requestController, sellerMessage, audioUrl: voicePreviewUrl || undefined };
     setTrainingBusy(true);
 
     try {
+      if (IS_GITHUB_PAGES) {
+        const feedback = guidedCoach(scenario, sellerMessage, turn, trainingMessages);
+        if (trainingRequestRef.current?.id !== requestId) return;
+        setTrainingFeedback(feedback);
+        setTrainingMessages((current) => [...current, { role: "customer", text: feedback.customerReply }]);
+        recordTrainingRound(feedback.score, scenario.id, feedback.skillScores);
+        return;
+      }
       const response = await apiFetch("/api/coach", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3849,13 +3334,18 @@ export default function Home() {
 
   function addFollowUp(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!newClient.trim() || !newNext.trim()) {
-      showToast("Preencha cliente e próxima ação", "error");
+    const result = prepareFollowUpEdit({ client: newClient, next: newNext, status: newStatus, priority: newPriority, amount: newAmount, done: false });
+    if (!result.values) {
+      if (result.field === "amount") setNewAmountError(result.error);
+      else showToast(result.error, "error");
       return;
     }
-    setFollowUps((current) => [{ id: `local-${Date.now()}`, client: newClient.trim(), status: newStatus, next: newNext.trim(), priority: newPriority, done: false }, ...current]);
+    const values = result.values;
+    setFollowUps((current) => [{ id: `local-${Date.now()}`, ...values }, ...current].slice(0, 240));
     setNewClient("");
     setNewNext("");
+    setNewAmount("");
+    setNewAmountError("");
     showToast("Pendência adicionada à sua conta");
   }
 
@@ -3867,23 +3357,12 @@ export default function Home() {
 
   function navigate(next: Section) {
     if (next !== "training") {
-      cancelTrainingRequest();
+      cancelTrainingRequest({ restoreDraft: true });
       cancelPendingVoiceCapture();
     }
     if (isRecording) stopVoiceCapture();
     setSection(next);
     window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  function reloadServerState() {
-    if (!authUser || !window.confirm("Recarregar a versão salva no servidor? A cópia local pendente será descartada.")) return;
-    pendingStateRef.current = null;
-    clearScopedLocalState(authUser.id);
-    setSaveStatus("idle");
-    setDataLoadError("");
-    setDataLoaded(false);
-    setHydrated(false);
-    setDataLoadAttempt((current) => current + 1);
   }
 
   function updateMetric(key: keyof typeof metrics, value: string) {
@@ -4087,65 +3566,62 @@ export default function Home() {
           <strong>{dataLoadError || (authUser ? "Abrindo seu espaço…" : "Carregando acesso…")}</strong>
           <span>{dataLoadError ? "Nenhum dado será sobrescrito enquanto a leitura não for concluída." : "Preparando o Guia Comercial Mult Portas"}</span>
           {dataLoadError && <button className="button primary" type="button" onClick={() => setDataLoadAttempt((current) => current + 1)}>Tentar novamente</button>}
+          {workspaceAccess && <button className="button secondary" type="button" disabled={authBusy} onClick={() => void handleReturnToPanel()}>Voltar ao painel</button>}
+          {damagedPendingBackup?.userId === authUserId && <>
+            <button className="button secondary" type="button" onClick={downloadDamagedPendingBackup}>Baixar cópia do rascunho</button>
+            <button className="button secondary" type="button" onClick={archivePendingBackupAndReload}>Guardar rascunho e abrir dados salvos</button>
+          </>}
         </section>
       </main>
     );
   }
 
   if (!authUser && !isAdmin) {
-    return <AuthScreen mode={authMode} setMode={(mode) => { setAuthMode(mode); setAuthError(""); }} form={authForm} setForm={setAuthForm} error={authError} busy={authBusy} onSubmit={handleAuthSubmit} />;
+    return <AuthScreen mode={authMode} setMode={(mode) => { setAuthMode(mode); setAuthError(""); }} form={authForm} setForm={setAuthForm} error={authError} busy={authBusy} setupAvailable={setupAvailable} sharedAccess={IS_SHARED_API} onSubmit={handleAuthSubmit} />;
   }
 
-  if (isAdmin) return <AccountCenter onLogout={handleLogout} externalError={authError} />;
+  if (isAdmin) return <AccountCenter onLogout={handleLogout} onOpenWorkspace={IS_SHARED_API ? handleOpenWorkspace : undefined} externalError={authError} isGithubPages={LOCAL_STORAGE_MODE} sharedAccess={IS_SHARED_API} request={apiFetch} />;
   if (!authUser) return null;
 
+  const currentGroup = workspaceGroups.find((group) => group.sections.includes(section)) ?? workspaceGroups[0];
+  const pendingFollowUps = followUps.filter((item) => !item.done).slice(0, 3);
+  const firstName = authUser.displayName.trim().split(/\s+/)[0];
+
   return (
-    <main className="app-shell">
-      <aside className="sidebar">
-        <div className="brand-lockup">
-          <div className="brand-mark">MP</div>
-          <div>
-            <div className="brand-name">MULT PORTAS</div>
-            <div className="brand-sub">Guia comercial interno</div>
-          </div>
-        </div>
-
-        <div className="sidebar-label">Navegação</div>
-        <nav className="sidebar-nav" aria-label="Navegação principal">
-          {sections.map((item) => (
-            <button key={item.id} className={`nav-item ${section === item.id ? "active" : ""}`} onClick={() => navigate(item.id)} aria-current={section === item.id ? "page" : undefined}>
-              <span className="nav-icon">{item.icon}</span>
-              <span className="nav-text"><strong>{item.label}</strong><small>{item.description}</small></span>
-              {item.id === "control" && <span className="nav-count">{openActionCount}</span>}
-            </button>
-          ))}
+    <>
+    <main className="workspace-app" inert={authBusy || undefined}>
+      <a className="workspace-skip" href="#workspace-main">Ir para o conteúdo</a>
+      <header className="workspace-masthead">
+        <button className="workspace-brand" type="button" onClick={() => navigate("overview")} aria-label="Mult Portas, página inicial">
+          <span className="workspace-monogram">M<span>P</span></span>
+          <span><strong>mult portas</strong><small>ESPAÇO DA EQUIPE</small></span>
+        </button>
+        <nav className="workspace-nav" aria-label="Navegação principal">
+          {workspaceGroups.map((group) => <button key={group.id} type="button" className={`workspace-nav-item ${currentGroup.id === group.id ? "active" : ""}`} aria-current={currentGroup.id === group.id ? "page" : undefined} onClick={() => navigate(group.sections[0])}><WorkspaceIcon name={group.icon} /><span>{group.label}</span>{group.id === "operate" && openActionCount > 0 && <b>{openActionCount}</b>}</button>)}
         </nav>
-
-        <div className="sidebar-bottom">
-          <div className="source-mini">
-            <span className="live-dot" />
-            <div><strong>Base estudada</strong><small>{studiedCatalogCount} catálogos · {studiedBrandCount} marcas</small></div>
-          </div>
-          <div className="sidebar-foot">Dados separados por funcionário · {today}</div>
+        <div className="workspace-user">
+          <span className="workspace-avatar">{firstName.slice(0, 1).toUpperCase()}</span>
+          <span className="workspace-user-copy"><strong>{firstName}</strong><small>{authUser.branch}</small></span>
+          {workspaceAccess ? <button className="profile-button" type="button" disabled={authBusy} onClick={() => void handleReturnToPanel()}>{authBusy ? "Aguarde…" : "Voltar ao painel"}</button> : <button className="profile-button" type="button" ref={profileTriggerRef} onClick={openProfileEditor}>Meu perfil</button>}
+          <button className="logout-button" type="button" disabled={authBusy} onClick={handleLogout}>Sair</button>
         </div>
-      </aside>
+      </header>
+      <div className="workspace-toolbar">
+        <nav className="workspace-subnav" aria-label={`Módulos de ${currentGroup.label}`}>
+          {currentGroup.sections.map((id) => { const item = sections.find((entry) => entry.id === id)!; return <button key={id} type="button" className={section === id ? "active" : ""} aria-current={section === id ? "page" : undefined} onClick={() => navigate(id)}>{item.label}{id === "control" && <span>{openActionCount}</span>}</button>; })}
+        </nav>
+        <div className="workspace-status">
+          <span className={`save-status ${saveStatus}`} role="status" aria-live="polite"><i />{saveStatusLabel}</span>
+          {(saveStatus === "error" || saveStatus === "offline") && <button className="sync-reload-button" type="button" onClick={() => { void flushPendingState(); }}>{LOCAL_STORAGE_MODE ? "Tentar salvar" : "Tentar sincronizar"}</button>}
+          {saveStatus === "conflict" && <button className="sync-reload-button" type="button" onClick={() => { void reloadAfterConflict(); }}>Guardar rascunho e carregar atualização</button>}
+          {conflictDraftAvailable && <button className="sync-reload-button" type="button" onClick={downloadConflictDraft}>Baixar rascunho salvo</button>}
+          <span>{today}</span>
+        </div>
+      </div>
 
-      <section className="content-shell">
-        <header className="topbar">
-          <div className="mobile-brand"><span className="brand-mark small">MP</span><strong>GUIA MULT PORTAS</strong></div>
-          <div className="breadcrumbs"><span>Mult Portas</span><b>/</b><strong>{sections.find((item) => item.id === section)?.label}</strong></div>
-          <div className="topbar-actions">
-            <span className={`save-status ${saveStatus}`} role="status" aria-live="polite"><i />{saveStatusLabel}</span>
-            {saveStatus === "conflict" && <button className="sync-reload-button" type="button" onClick={reloadServerState}>Recarregar dados salvos</button>}
-            <span className="date-chip">{today}</span>
-            <div className="user-area">
-              <span className="user-chip">{authUser.displayName.slice(0, 1).toUpperCase()}</span>
-              <div className="user-details"><strong>{authUser.displayName}</strong><small>{authUser.branch} · {authUser.username}</small></div>
-              <button className="profile-button" type="button" ref={profileTriggerRef} onClick={openProfileEditor}>Meu perfil</button>
-              <button className="logout-button" type="button" onClick={handleLogout}>Sair da conta</button>
-            </div>
-          </div>
-        </header>
+      {workspaceAccess && <div className="workspace-access-notice" role="status"><WorkspaceIcon name="work" /><span>Espaço de <strong>{authUser.displayName}</strong><small>@{authUser.username} · Dados salvos em qualquer computador aparecem neste perfil. Atualização automática a cada 15 segundos.</small>{workspaceSyncNotice && <small className="workspace-sync-error">{workspaceSyncNotice}</small>}</span></div>}
+
+      <section className="workspace-content" id="workspace-main" tabIndex={-1}>
 
         {profileOpen && (
           <div className="profile-backdrop" role="presentation" onMouseDown={closeProfileEditor}>
@@ -4169,87 +3645,16 @@ export default function Home() {
           </div>
         )}
 
-        <div className="mobile-nav" aria-label="Navegação rápida">
-          {sections.map((item) => <button key={item.id} className={section === item.id ? "active" : ""} onClick={() => navigate(item.id)} aria-current={section === item.id ? "page" : undefined}>{item.icon} {item.label}</button>)}
-        </div>
-
-        {section === "overview" && (
-          <div className="page-content">
-            <section className="hero-panel">
-              <div className="hero-copy">
-                <div className="eyebrow"><span className="eyebrow-line" /> PAINEL DE COMANDO · MULT PORTAS {authUser.branch.toUpperCase()}</div>
-                <h1>Venda com clareza.<br /><em>Acompanhe sem esquecer.</em></h1>
-                <p>Um guia prático para escolher melhor, retornar no momento certo e transformar cada orçamento em próximo passo.</p>
-                <div className="hero-actions">
-                  <button className="button primary" onClick={() => navigate("script")}>Começar atendimento <span>↗</span></button>
-                  <button className="button ghost" onClick={() => navigate("catalog")}>Pesquisar catálogo <span>⌕</span></button>
-                  <button className="button coach-button" onClick={() => navigate("training")}>Treinar conversa <span>✦</span></button>
-                  <button className="button message-button" onClick={() => navigate("messages")}>Criar mensagem <span>✎</span></button>
-                  <button className="button fair-button" onClick={() => navigate("fair")}>Convite Feirão <span>✉</span></button>
-                  <button className="button factory-button" onClick={() => navigate("factory")}>Requisição fábrica <span>▤</span></button>
-                </div>
-                <div className="hero-proof"><span>✓</span> 41 anos de experiência · atendimento em 85 cidades da região · qualidade e garantia conforme a linha.</div>
-              </div>
-              <div className="hero-visual" aria-hidden="true">
-                <div className="visual-orbit orbit-one" />
-                <div className="visual-orbit orbit-two" />
-                <div className="visual-core"><span>MP</span><small>vendas</small></div>
-                <div className="visual-tag tag-top">MARCAS <b>08</b></div>
-                <div className="visual-tag tag-bottom">ORÇAMENTOS <b>{portfolioCount}</b></div>
-                <div className="visual-line line-one" /><div className="visual-line line-two" />
-              </div>
-            </section>
-
-            <section className="stats-grid" aria-label="Resumo da operação">
-              <article className="stat-card"><div className="stat-top"><span>Carteira registrada</span><span className="stat-icon gray">⌁</span></div><strong>{portfolioCount}</strong><small>orçamentos informados na sua conta</small></article>
-              <article className="stat-card"><div className="stat-top"><span>Com número oficial</span><span className="stat-icon amber">#</span></div><strong>{officialQuoteCount}</strong><small>identificadores preservados</small></article>
-              <article className="stat-card"><div className="stat-top"><span>Incompletos / sem número</span><span className="stat-icon soft">!</span></div><strong>{incompleteQuoteCount}</strong><small>não cobrar sem completar o contexto</small></article>
-              <article className="stat-card dark-stat"><div className="stat-top"><span>Próximo foco</span><span className="stat-icon light">→</span></div><strong>{openActionCount} {openActionCount === 1 ? "ação" : "ações"}</strong><small>{openActionCount ? "medida, decisão ou retorno marcado" : "nenhuma ação pendente"}</small></article>
-            </section>
-
-            <section className="trust-strip" aria-label="Provas institucionais da Mult Portas">
-              <div className="trust-intro"><span className="section-kicker">COMO APRESENTAR A EMPRESA</span><h2>Confiança que cabe em uma frase.</h2><p>Use estes pontos para abrir a conversa com segurança, sem transformar o atendimento em discurso pronto.</p></div>
-              <div className="trust-facts"><div><strong>41</strong><span>anos de experiência</span></div><div><strong>85</strong><span>cidades atendidas</span></div><div><strong>✓</strong><span>qualidade e garantia por linha</span></div></div>
-              <button className="button dark" onClick={() => navigate("messages")}>Usar na mensagem <span>✎</span></button>
-            </section>
-
-            <section className="overview-grid">
-              <article className="panel next-panel">
-                <div className="panel-heading"><div><span className="section-kicker">AGORA</span><h2>O que fazer em seguida</h2></div><button className="text-button" onClick={() => navigate("control")}>Abrir controle <span>→</span></button></div>
-                <div className="next-list">
-                  <div className="next-row"><span className="number-dot">01</span><div><strong>Qualifique antes de indicar</strong><p>Ambiente, objetivo, medida, quantidade e prazo.</p></div><button onClick={() => navigate("script")}>Ver roteiro</button></div>
-                  <div className="next-row"><span className="number-dot">02</span><div><strong>Faça o retorno com motivo</strong><p>Não é “só passando”; é resolver uma dúvida.</p></div><button onClick={() => navigate("timing")}>Ver timing</button></div>
-                  <div className="next-row"><span className="number-dot">03</span><div><strong>Complete o cadastro</strong><p>Valores e status exatos; desconhecido fica “A confirmar”.</p></div><button onClick={() => navigate("control")}>Registrar</button></div>
-                  <div className="next-row"><span className="number-dot">04</span><div><strong>Prepare a requisição técnica</strong><p>Uma linha por item, sem misturar consulta de fábrica com venda.</p></div><button onClick={() => navigate("factory")}>Montar</button></div>
-                </div>
-              </article>
-              <article className="panel progress-panel">
-                <div className="panel-heading"><div><span className="section-kicker">EVOLUÇÃO</span><h2>Seu nível de atendimento</h2></div><span className="progress-value">{completedSales}/5</span></div>
-                <div className="progress-track"><span style={{ width: `${(completedSales / salesSteps.length) * 100}%` }} /></div>
-                <p className="progress-copy">Marque cada etapa conforme você aplica. O objetivo é sair do “tirar preço” para conduzir a decisão.</p>
-                <div className="level-row"><span className="level active">Básico</span><span className={completedSales >= 2 ? "level active" : "level"}>Seguro</span><span className={completedSales >= 4 ? "level active" : "level"}>Consultivo</span><span className={completedSales === 5 ? "level active" : "level"}>Gestor</span></div>
-                <button className="button dark full" onClick={() => navigate("script")}>Continuar trilha <span>→</span></button>
-              </article>
-            </section>
-
-            <section className="catalog-strip">
-              <div><span className="section-kicker">BASE DE PRODUTO</span><h2>Oito marcas. Uma lógica de indicação.</h2><p>Comece pelo problema do cliente; use a marca como solução, não como lista infinita.</p></div>
-              <div className="brand-pills">{(Object.keys(brandData) as BrandId[]).map((id) => <button key={id} style={{ "--brand-accent": brandData[id].accent } as React.CSSProperties} onClick={() => { selectBrand(id); navigate("catalog"); }}><span className="pill-dot" />{brandData[id].short}<small>{brandData[id].descriptor}</small></button>)}</div>
-            </section>
-          </div>
-        )}
+        {section === "overview" && <HomeWorkspace firstName={firstName} branch={authUser.branch} brands={brandData} brand={brand} portfolioCount={portfolioCount} officialQuoteCount={officialQuoteCount} incompleteQuoteCount={incompleteQuoteCount} openActionCount={openActionCount} completedSales={completedSales} learningMetric={learningMetric} studiedBrandCount={studiedBrandCount} studiedCatalogCount={studiedCatalogCount} pending={pendingFollowUps} onNavigate={navigate} onSelectBrand={selectBrand} />}
 
         {section === "script" && (
           <div className="page-content">
-            <div className="section-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> TRILHA DE ATENDIMENTO</span><h1>Do primeiro “quanto custa?”<br /><em>até a decisão.</em></h1><p>Use as perguntas na ordem. Quanto melhor o diagnóstico, menos o atendimento vira disputa de preço.</p></div><div className="intro-badge"><strong>{completedSales}/05</strong><span>etapas marcadas</span></div></div>
-            <section className="opening-section panel">
-              <div className="opening-heading"><div><span className="section-kicker">RECOMENDAÇÕES DE INICIAÇÃO</span><h2>Comece a conversa com intenção.</h2><p>Escolha a situação mais parecida com o atendimento e use a frase como ponto de partida. Depois, adapte ao que o cliente responder.</p></div><button className="text-button" onClick={() => navigate("messages")}>Abrir planejador <span>→</span></button></div>
-              <div className="opening-grid">{openingRecommendations.map((item) => <article className="opening-card" key={item.id}><span className="opening-tag">{item.tag}</span><h3>{item.title}</h3><p>{item.advice}</p><div className="opening-message">“{item.message}”</div><button className="copy-button" onClick={() => copyMessage(item.message)}>Copiar início <span>⧉</span></button></article>)}</div>
-            </section>
-            <div className="script-layout">
-              <div className="step-list">
+            <div className="section-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> TRILHA DE ATENDIMENTO</span><h1>Roteiro de venda</h1><p className="module-caption">Do primeiro contato a uma decisão bem conduzida.</p><p>Use as perguntas na ordem. Quanto melhor o diagnóstico, menos o atendimento vira disputa de preço.</p></div><div className="intro-badge"><strong>{completedSales}/05</strong><span>etapas marcadas</span></div></div>
+
+            <div className="script-layout sales-workbench">
+              <div className="step-list" role="group" aria-label="Etapas do roteiro">
                 <div className="step-line" />
-                {salesSteps.map((step, index) => <button key={step.id} className={`step-item ${activeSalesStep === index ? "active" : ""} ${doneSales.includes(step.id) ? "done" : ""}`} onClick={() => setActiveSalesStep(index)}><span className="step-bullet">{doneSales.includes(step.id) ? "✓" : step.level}</span><span><strong>{step.title}</strong><small>{step.subtitle}</small></span><span className="step-arrow">→</span></button>)}
+                {salesSteps.map((step, index) => <button key={step.id} className={`step-item ${activeSalesStep === index ? "active" : ""} ${doneSales.includes(step.id) ? "done" : ""}`} aria-pressed={activeSalesStep === index} onClick={() => setActiveSalesStep(index)}><span className="step-bullet">{doneSales.includes(step.id) ? "✓" : step.level}</span><span><strong>{step.title}</strong><small>{step.subtitle}</small></span><span className="step-arrow">→</span></button>)}
               </div>
               <article className="script-detail panel">
                 <div className="detail-top"><div><span className="section-kicker">ETAPA {activeSales.level}</span><h2>{activeSales.title}</h2><p>{activeSales.subtitle}</p></div><span className="detail-index">0{activeSalesStep + 1}</span></div>
@@ -4260,18 +3665,22 @@ export default function Home() {
               </article>
             </div>
             <div className="principles-grid"><article><span>01</span><strong>Não invente lacunas</strong><p>Sem medida, valor ou modelo confirmado, registre “A confirmar”.</p></article><article><span>02</span><strong>Uma prioridade por vez</strong><p>Cliente tem um status principal; o histórico continua separado.</p></article><article><span>03</span><strong>Venda a solução</strong><p>Kit, batente, guarnição, rodapé e complementos entram quando fizerem sentido.</p></article></div>
+            <details className="module-reference"><summary>Modelos para começar a conversa <span>+</span></summary><section className="opening-section panel">
+              <div className="opening-heading"><div><span className="section-kicker">RECOMENDAÇÕES DE INICIAÇÃO</span><h2>Comece a conversa com intenção.</h2><p>Escolha a situação mais parecida com o atendimento e use a frase como ponto de partida. Depois, adapte ao que o cliente responder.</p></div><button className="text-button" onClick={() => navigate("messages")}>Abrir planejador <span>→</span></button></div>
+              <div className="opening-grid">{openingRecommendations.map((item) => <article className="opening-card" key={item.id}><span className="opening-tag">{item.tag}</span><h3>{item.title}</h3><p>{item.advice}</p><div className="opening-message">“{item.message}”</div><button className="copy-button" onClick={() => copyMessage(item.message)}>Copiar início <span>⧉</span></button></article>)}</div>
+            </section></details>
           </div>
         )}
 
         {section === "seller" && (
           <div className="page-content">
-            <div className="section-intro seller-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> DESENVOLVIMENTO DO FUNCIONÁRIO</span><h1>Ser um bom vendedor<br /><em>é conduzir bem.</em></h1><p>Venda não é falar mais. É entender o cliente, organizar a solução e deixar claro qual é o próximo passo.</p></div><div className="seller-score"><strong>06</strong><span>hábitos para praticar</span><small>um atendimento por vez</small></div></div>
+            <div className="section-intro seller-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> DESENVOLVIMENTO DO FUNCIONÁRIO</span><h1>Desenvolva seu atendimento</h1><p className="module-caption">Seis hábitos para conduzir a conversa com segurança.</p><p>Venda não é falar mais. É entender o cliente, organizar a solução e deixar claro qual é o próximo passo.</p></div><div className="seller-score"><strong>06</strong><span>hábitos para praticar</span><small>um atendimento por vez</small></div></div>
 
             <section className="seller-hero panel"><div><span className="section-kicker">A REGRA PRINCIPAL</span><h2>Antes de oferecer, entenda.</h2><p>O cliente não procura apenas uma porta ou uma janela. Ele procura segurança para escolher certo, evitar retrabalho e fazer a obra avançar.</p></div><div className="seller-hero-quote">“Quem pergunta melhor, indica melhor.”</div></section>
 
-            <section className="seller-pillars"><article><span>01</span><h3>Ouça de verdade</h3><p>Não interrompa. Anote ambiente, medida, objetivo, quantidade e prazo.</p><strong>Pratique:</strong><small>repita o que entendeu antes de apresentar.</small></article><article><span>02</span><h3>Faça perguntas</h3><p>Perguntas evitam indicação errada e mostram que você está cuidando da compra.</p><strong>Pratique:</strong><small>faça pelo menos três perguntas antes do preço.</small></article><article><span>03</span><h3>Explique com clareza</h3><p>Troque termos difíceis por benefícios que o cliente consegue visualizar.</p><strong>Pratique:</strong><small>fale uma ideia por vez e confirme se ficou claro.</small></article><article><span>04</span><h3>Seja preciso</h3><p>Não invente medida, valor, estoque, garantia ou prazo. Use “A confirmar” quando necessário.</p><strong>Pratique:</strong><small>confirme a informação antes de prometer.</small></article><article><span>05</span><h3>Defenda valor</h3><p>Preço faz sentido quando o cliente entende o que está incluso e por que a opção atende.</p><strong>Pratique:</strong><small>compare solução, acabamento, qualidade e pós-venda.</small></article><article><span>06</span><h3>Conduza o próximo passo</h3><p>Todo atendimento precisa terminar com uma ação: medida, escolha, retorno ou fechamento.</p><strong>Pratique:</strong><small>combine quem fará o quê e quando.</small></article></section>
 
-            <div className="seller-practice-grid"><section className="panel seller-routine"><div className="panel-heading"><div><span className="section-kicker">ROTINA DE 10 MINUTOS</span><h2>Treino diário do vendedor</h2></div><span className="seller-routine-badge">TODOS OS DIAS</span></div><div className="seller-routine-list"><div><b>02 min</b><span>Leia um produto e explique em voz alta para qual ambiente ele serve.</span></div><div><b>03 min</b><span>Treine uma abertura: cumprimente, pergunte e confirme a necessidade.</span></div><div><b>03 min</b><span>Responda a uma objeção sem discutir: acolha, explique e devolva uma pergunta.</span></div><div><b>02 min</b><span>Revise um atendimento e registre o que faltou para o próximo passo.</span></div></div><button className="button dark" onClick={() => navigate("training")}>Praticar no treino de conversa <span>✦</span></button></section><section className="panel seller-language"><span className="section-kicker">FRASES QUE AJUDAM</span><h2>Fale como consultor.</h2><div className="seller-phrase"><span>ABERTURA</span><p>“Para eu te indicar a opção certa, posso entender primeiro o ambiente e as medidas?”</p><button className="copy-button" onClick={() => copyMessage("Para eu te indicar a opção certa, posso entender primeiro o ambiente e as medidas?")}>Copiar frase <span>⧉</span></button></div><div className="seller-phrase"><span>OBJEÇÃO DE PREÇO</span><p>“Entendo. Vamos comparar o que está incluso para você ver qual opção realmente atende melhor.”</p><button className="copy-button" onClick={() => copyMessage("Entendo. Vamos comparar o que está incluso para você ver qual opção realmente atende melhor.")}>Copiar frase <span>⧉</span></button></div><div className="seller-phrase"><span>FECHAMENTO</span><p>“Se essa opção atende ao que você precisa, o próximo passo é confirmarmos a medida e a cor, certo?”</p><button className="copy-button" onClick={() => copyMessage("Se essa opção atende ao que você precisa, o próximo passo é confirmarmos a medida e a cor, certo?")}>Copiar frase <span>⧉</span></button></div></section></div>
+
+            <div className="seller-manual"><aside className="seller-practice-aside"><section className="panel seller-routine"><div className="panel-heading"><div><span className="section-kicker">ROTINA DE 10 MINUTOS</span><h2>Treino diário do vendedor</h2></div><span className="seller-routine-badge">TODOS OS DIAS</span></div><div className="seller-routine-list"><div><b>02 min</b><span>Leia um produto e explique em voz alta para qual ambiente ele serve.</span></div><div><b>03 min</b><span>Treine uma abertura: cumprimente, pergunte e confirme a necessidade.</span></div><div><b>03 min</b><span>Responda a uma objeção sem discutir: acolha, explique e devolva uma pergunta.</span></div><div><b>02 min</b><span>Revise um atendimento e registre o que faltou para o próximo passo.</span></div></div><button className="button dark" onClick={() => navigate("training")}>Praticar no treino de conversa <span>✦</span></button></section></aside><div className="seller-manual-main"><section className="seller-pillars"><details className="seller-habit"><summary><span>01</span><h3>Ouça de verdade</h3><b>+</b></summary><div><p>Não interrompa. Anote ambiente, medida, objetivo, quantidade e prazo.</p><strong>Pratique:</strong><small>repita o que entendeu antes de apresentar.</small></div></details><details className="seller-habit"><summary><span>02</span><h3>Faça perguntas</h3><b>+</b></summary><div><p>Perguntas evitam indicação errada e mostram que você está cuidando da compra.</p><strong>Pratique:</strong><small>faça pelo menos três perguntas antes do preço.</small></div></details><details className="seller-habit"><summary><span>03</span><h3>Explique com clareza</h3><b>+</b></summary><div><p>Troque termos difíceis por benefícios que o cliente consegue visualizar.</p><strong>Pratique:</strong><small>fale uma ideia por vez e confirme se ficou claro.</small></div></details><details className="seller-habit"><summary><span>04</span><h3>Seja preciso</h3><b>+</b></summary><div><p>Não invente medida, valor, estoque, garantia ou prazo. Use “A confirmar” quando necessário.</p><strong>Pratique:</strong><small>confirme a informação antes de prometer.</small></div></details><details className="seller-habit"><summary><span>05</span><h3>Defenda valor</h3><b>+</b></summary><div><p>Preço faz sentido quando o cliente entende o que está incluso e por que a opção atende.</p><strong>Pratique:</strong><small>compare solução, acabamento, qualidade e pós-venda.</small></div></details><details className="seller-habit"><summary><span>06</span><h3>Conduza o próximo passo</h3><b>+</b></summary><div><p>Todo atendimento precisa terminar com uma ação: medida, escolha, retorno ou fechamento.</p><strong>Pratique:</strong><small>combine quem fará o quê e quando.</small></div></details></section><section className="panel seller-language"><span className="section-kicker">FRASES QUE AJUDAM</span><h2>Fale como consultor.</h2><div className="seller-phrase"><span>ABERTURA</span><p>“Para eu te indicar a opção certa, posso entender primeiro o ambiente e as medidas?”</p><button className="copy-button" onClick={() => copyMessage("Para eu te indicar a opção certa, posso entender primeiro o ambiente e as medidas?")}>Copiar frase <span>⧉</span></button></div><div className="seller-phrase"><span>OBJEÇÃO DE PREÇO</span><p>“Entendo. Vamos comparar o que está incluso para você ver qual opção realmente atende melhor.”</p><button className="copy-button" onClick={() => copyMessage("Entendo. Vamos comparar o que está incluso para você ver qual opção realmente atende melhor.")}>Copiar frase <span>⧉</span></button></div><div className="seller-phrase"><span>FECHAMENTO</span><p>“Se essa opção atende ao que você precisa, o próximo passo é confirmarmos a medida e a cor, certo?”</p><button className="copy-button" onClick={() => copyMessage("Se essa opção atende ao que você precisa, o próximo passo é confirmarmos a medida e a cor, certo?")}>Copiar frase <span>⧉</span></button></div></section></div></div>
 
             <section className="seller-avoid panel"><div className="seller-avoid-head"><span className="section-kicker">CHECKLIST ANTES DE ENVIAR O ORÇAMENTO</span><h2>Um bom atendimento deixa o cliente seguro.</h2></div><div className="seller-checks"><span>✓ Eu entendi o ambiente e o objetivo.</span><span>✓ Confirmei medidas, abertura e quantidade.</span><span>✓ Expliquei o que está incluso.</span><span>✓ Mantive valores e prazos exatamente como confirmados.</span><span>✓ Combinei o próximo passo e o momento do retorno.</span></div><button className="button primary" onClick={() => navigate("script")}>Abrir roteiro completo <span>→</span></button></section>
           </div>
@@ -4282,18 +3691,57 @@ export default function Home() {
             <div className="section-intro training-intro">
               <div>
                 <span className="eyebrow"><span className="eyebrow-line" /> LABORATÓRIO DE CONVERSA</span>
-                <h1>Venda melhor<br /><em>na prática.</em></h1>
+                <h1>Treino de conversa</h1><p className="module-caption">Escolha um cenário, responda ao cliente e revise sua condução.</p>
                 <p>Treine respostas para situações reais da Mult Portas. O cliente simulado reage, o treinador avalia e você aprende a conduzir sem inventar informação.</p>
               </div>
               <div className="training-score-card"><span>ÍNDICE DE APRENDIZADO</span><strong>{learningMetric}<small>/100</small></strong><small>{learningStage}{trainingScores.length ? ` · média ${trainingAverage.toFixed(1)}/10` : " · comece a primeira rodada"}</small><small>{trainingStats.rounds} rodada{trainingStats.rounds === 1 ? "" : "s"} · melhor {trainingStats.best ? `${trainingStats.best}/10` : "—"}</small></div>
             </div>
 
-            <section className="training-hero panel">
+
+
+
+
+            <div className="training-layout">
+              <details className="training-scenarios panel" open={!trainingStarted}><summary className="training-scenario-summary"><span><small>CENÁRIOS DE TREINO</small><strong>{currentTrainingScenario.title}</strong></span><span>Trocar cenário +</span></summary>
+                <div className="panel-heading"><div><span className="section-kicker">CENÁRIOS</span><h2>Escolha sua situação</h2></div><span className="training-count">{visibleTrainingScenarios.length}/{trainingScenarios.length}</span></div>
+                <div className="training-filters" role="tablist" aria-label="Filtrar cenários por nível">{(["Todos", "Básico", "Intermediário", "Avançado"] as TrainingFilter[]).map((level) => <button key={level} className={trainingLevelFilter === level ? "active" : ""} onClick={() => selectTrainingLevel(level)} role="tab" aria-selected={trainingLevelFilter === level} disabled={trainingBusy}>{level}</button>)}</div>
+                <div className="scenario-list">{visibleTrainingScenarios.map((scenario) => { const index = trainingScenarios.findIndex((item) => item.id === scenario.id); return <button key={scenario.id} className={`scenario-card ${activeTrainingScenario === index ? "active" : ""}`} onClick={() => { setActiveTrainingScenario(index); if (trainingStarted) startTraining(index); }} aria-pressed={activeTrainingScenario === index} disabled={trainingBusy}><span className={`scenario-level ${priorityClass(scenario.level === "Básico" ? "Baixa" : scenario.level === "Intermediário" ? "Média" : "Alta")}`}>{scenario.level}</span><span className="scenario-copy"><strong>{scenario.title}</strong><small>{scenario.tag} · {scenario.objective}</small></span><span className="scenario-arrow">→</span></button>; })}</div>
+                <div className="scenario-note"><span>✦</span><p>Comece pelo básico e avance quando conseguir conduzir a conversa sem correr para o preço.</p></div>
+              </details>
+
+              <section className="training-workspace panel">
+                {!trainingStarted ? (
+                  <div className="training-empty-state"><span className="empty-icon">◉</span><span className="section-kicker">SIMULAÇÃO PRONTA</span><h2>{currentTrainingScenario.title}</h2><p>{currentTrainingScenario.context}</p><div className="training-objective"><span>OBJETIVO DO TREINO</span><strong>{currentTrainingScenario.objective}</strong></div><div className="training-signal-row">{currentTrainingScenario.signals.slice(0, 3).map((signal) => <span key={signal}>✓ {signal}</span>)}</div><div className="voice-promise"><span>◉</span><div><strong>Treino por fala incluído</strong><small>{voiceSupported ? "Grave, revise a transcrição e ouça o cliente simulado." : "Você poderá usar texto se o navegador não liberar o microfone."}</small></div></div><button className="button primary" onClick={() => startTraining()}>Começar simulação <span>↗</span></button></div>
+                ) : (
+                  <>
+                    <div className="training-session-head"><div><span className="section-kicker">{currentTrainingScenario.tag} · {currentTrainingScenario.level.toUpperCase()}</span><h2>{currentTrainingScenario.title}</h2></div><div className="training-session-actions"><span className={`voice-ready ${voiceSupported ? "ready" : "limited"}`}><span />{voiceSupported ? "voz disponível" : "modo texto"}</span><button className="text-button" onClick={resetTraining}>Encerrar treino <span>×</span></button></div></div>
+                    <div className="training-chat" aria-live="polite">
+                      <div className="training-chat-scroll">
+                        {trainingMessages.map((message, index) => <div className={`training-bubble ${message.role}`} key={`${message.role}-${index}`}><div className="bubble-label"><span>{message.role === "customer" ? "CLIENTE SIMULADO" : "SUA RESPOSTA"}</span>{message.role === "customer" && <button className="speak-button" type="button" onClick={() => speakText(message.text, `customer-${index}`)}>{speakingMessageId === `customer-${index}` ? "Parar áudio" : "Ouvir cliente"} <span>{speakingMessageId === `customer-${index}` ? "■" : "▶"}</span></button>}</div><p>{message.text}</p>{message.audioUrl && <audio className="voice-audio" controls preload="metadata" src={message.audioUrl} aria-label="Ouvir sua resposta gravada" />}</div>)}
+                        {trainingBusy && <div className="training-thinking"><span className="thinking-dot" /><span className="thinking-dot" /><span className="thinking-dot" /> treinador analisando</div>}
+                        <div ref={trainingChatEndRef} aria-hidden="true" />
+                      </div>
+                      <div className="training-composer-shell">
+                        <div className="training-mode-switch" aria-label="Modo de resposta"><button type="button" className={trainingInputMode === "voice" ? "active" : ""} onClick={() => selectTrainingInputMode("voice")} aria-pressed={trainingInputMode === "voice"} disabled={trainingBusy || voiceCapturePending || !voiceSupported}>◉ Falar</button><button type="button" className={trainingInputMode === "text" ? "active" : ""} onClick={() => selectTrainingInputMode("text")} aria-pressed={trainingInputMode === "text"} disabled={trainingBusy || voiceCapturePending}>Aa Digitar</button></div>
+                        {trainingInputMode === "voice" && <div className="voice-control-panel"><button type="button" className={`voice-record-button ${isRecording ? "recording" : ""}`} onClick={isRecording ? stopVoiceCapture : startVoiceCapture} disabled={trainingBusy || voiceCapturePending} aria-pressed={isRecording}><span className="voice-mic">{isRecording ? "■" : "●"}</span><span>{voiceCapturePending ? "Aguardando microfone…" : isRecording ? `Parar gravação · ${formatVoiceDuration(voiceSeconds)}` : "Gravar resposta"}</span></button><div className="voice-control-copy"><strong>{voiceStatus}</strong><small>{speechSupported ? "A fala é transcrita no navegador e pode ser editada antes do envio." : "Seu navegador não transcreve automaticamente; você ainda pode gravar e digitar a resposta."}</small></div>{voicePreviewUrl && !isRecording && <audio className="voice-preview" controls preload="metadata" src={voicePreviewUrl} aria-label="Prévia da sua resposta gravada" />} {(voicePreviewUrl || voiceTranscript) && !isRecording && <button type="button" className="voice-discard" onClick={discardVoiceDraft}>Refazer <span>↻</span></button>}</div>}
+                        <form className="training-composer" onSubmit={sendTrainingMessage}><textarea value={trainingInput} onChange={(event) => setTrainingInput(event.target.value)} placeholder={trainingInputMode === "voice" ? "Sua transcrição aparece aqui. Revise antes de enviar..." : "Digite como você responderia ao cliente..."} aria-label="Sua resposta para o cliente" disabled={trainingBusy || isRecording || voiceCapturePending} rows={trainingInputMode === "voice" ? 2 : 1} />{voiceInterim && <span className="voice-interim">ouvindo: {voiceInterim}</span>}<button className="button dark" type="submit" disabled={trainingBusy || isRecording || voiceCapturePending || !trainingInput.trim()}>{trainingBusy ? "Analisando" : "Enviar resposta"} <span>↗</span></button></form>
+                      </div>
+                    </div>
+                    <div className="training-session-foot"><span>Regra do treino: não invente medida, valor, estoque ou prazo.</span><span>{trainingTurns} resposta{trainingTurns === 1 ? "" : "s"} enviada{trainingTurns === 1 ? "" : "s"} · melhor neste cenário {trainingStats.scenarioStats[currentTrainingScenario.id]?.best ? `${trainingStats.scenarioStats[currentTrainingScenario.id].best}/10` : "—"}</span></div>
+                  </>
+                )}
+              </section>
+            </div>
+
+            {trainingFeedback && <section className="training-feedback panel" aria-live="polite"><div className="feedback-score"><strong>{trainingFeedback.score}</strong><span>/10</span><small>{trainingFeedback.mode === "contextual" ? "feedback contextual" : "feedback guiado"}</small></div><div className="feedback-main"><span className="section-kicker">LEITURA DA RESPOSTA</span><h2>{trainingFeedback.summary}</h2><div className="feedback-insights"><div><span className="mini-label">TOM DO CLIENTE</span><strong>{trainingFeedback.customerMood}</strong></div><div><span className="mini-label">O QUE FALTA AGORA</span><strong>{trainingFeedback.customerNeed}</strong></div><div><span className="mini-label">LEITURA DO TREINADOR</span><strong>{trainingFeedback.coachNote}</strong></div></div><div className="feedback-columns"><div><span className="mini-label">VOCÊ ACERTOU</span>{trainingFeedback.strengths.map((item) => <p key={item}>✓ {item}</p>)}</div><div><span className="mini-label">PRÓXIMO AJUSTE</span>{trainingFeedback.improvements.map((item) => <p key={item}>→ {item}</p>)}</div></div><div className="feedback-next"><span>PRÓXIMA JOGADA</span><strong>{trainingFeedback.nextMove}</strong></div><div className="feedback-actions"><button className="button dark" onClick={() => startTraining()}>Repetir cenário <span>↻</span></button><button className="text-button" onClick={resetTraining}>Escolher outro cenário <span>→</span></button></div></div></section>}
+
+            {trainingFeedback && <section className="training-coach-detail panel" aria-label="Mapa de competências da resposta"><div className="training-coach-detail-head"><div><span className="section-kicker">DEBRIEF PROFISSIONAL</span><h2>{trainingFeedback.phase}</h2></div><span className="training-coach-mode">{trainingFeedback.mode === "contextual" ? "análise contextual" : "análise guiada"}</span></div><small className="training-coach-average">Média acumulada das habilidades: {Math.round((averageTrainingSkills.acolhimento + averageTrainingSkills.diagnostico + averageTrainingSkills.precisao + averageTrainingSkills.valor + averageTrainingSkills.proximoPasso) / 5)}/10</small><div className="training-skills-grid">{trainingSkillMeta.map((skill) => <div className="training-skill" key={skill.id}><div><strong>{skill.label}</strong><span>{trainingFeedback.skillScores[skill.id]}/10</span></div><small>{skill.hint}</small><div className="training-skill-bar"><span style={{ width: `${trainingFeedback.skillScores[skill.id] * 10}%` }} /></div></div>)}</div><div className="training-reflection-grid"><div><span className="mini-label">PERGUNTA DE REFLEXÃO</span><p>{trainingFeedback.coachQuestion}</p></div><div><span className="mini-label">COMO TENTAR DE NOVO</span><p>{trainingFeedback.retryGuide}</p></div></div></section>}
+
+            <section className="training-rules"><div><span>01</span><strong>Diagnóstico antes do preço</strong><p>Descubra ambiente, objetivo, medida, quantidade e prazo.</p></div><div><span>02</span><strong>Valor com contexto</strong><p>Compare o que está incluso e separe principal, alternativa e “A confirmar”.</p></div><div><span>03</span><strong>Próximo passo claro</strong><p>Todo atendimento termina com ação, responsável e timing definidos.</p></div></section>
+            <div className="training-reference-grid"><details className="module-reference"><summary>Como funciona o treino <span>+</span></summary><section className="training-hero panel">
               <div className="training-hero-main"><div className="coach-pulse"><span>◉</span></div><div><span className="section-kicker">ASSISTENTE DE TREINO COMERCIAL</span><h2>O cliente reage ao que você fala — agora com voz.</h2><p>Fale como no WhatsApp, revise a transcrição, ouça o cliente simulado e receba uma leitura específica do que ele entendeu, do que falta e do próximo passo.</p></div></div>
               <div className="training-feature-list"><span><b>01</b> Fale como no atendimento real</span><span><b>02</b> O cliente responde ao seu conteúdo</span><span><b>03</b> Receba nota e próximo movimento</span></div>
-            </section>
-
-            <section className="learning-metric panel" aria-labelledby="learning-metric-title">
+            </section></details><details className="module-reference"><summary>Meu progresso e competências <span>+</span></summary><section className="learning-metric panel" aria-labelledby="learning-metric-title">
               <div className="learning-metric-copy">
                 <span className="section-kicker">EVOLUÇÃO DO FUNCIONÁRIO</span>
                 <h2 id="learning-metric-title">Seu aprendizado está sendo acompanhado.</h2>
@@ -4310,66 +3758,31 @@ export default function Home() {
                 <div><strong>{trainingStats.best ? `${trainingStats.best}/10` : "—"}</strong><span>melhor nota</span></div>
                 <div><strong>{masteredScenarios}</strong><span>cenários dominados</span></div>
               </div>
-            </section>
-
-            <div className="training-layout">
-              <aside className="training-scenarios panel">
-                <div className="panel-heading"><div><span className="section-kicker">CENÁRIOS</span><h2>Escolha sua situação</h2></div><span className="training-count">{visibleTrainingScenarios.length}/{trainingScenarios.length}</span></div>
-                <div className="training-filters" role="tablist" aria-label="Filtrar cenários por nível">{(["Todos", "Básico", "Intermediário", "Avançado"] as TrainingFilter[]).map((level) => <button key={level} className={trainingLevelFilter === level ? "active" : ""} onClick={() => selectTrainingLevel(level)} role="tab" aria-selected={trainingLevelFilter === level} disabled={trainingBusy}>{level}</button>)}</div>
-                <div className="scenario-list">{visibleTrainingScenarios.map((scenario) => { const index = trainingScenarios.findIndex((item) => item.id === scenario.id); return <button key={scenario.id} className={`scenario-card ${activeTrainingScenario === index ? "active" : ""}`} onClick={() => { setActiveTrainingScenario(index); if (trainingStarted) startTraining(index); }} aria-pressed={activeTrainingScenario === index} disabled={trainingBusy}><span className={`scenario-level ${priorityClass(scenario.level === "Básico" ? "Baixa" : scenario.level === "Intermediário" ? "Média" : "Alta")}`}>{scenario.level}</span><span className="scenario-copy"><strong>{scenario.title}</strong><small>{scenario.tag} · {scenario.objective}</small></span><span className="scenario-arrow">→</span></button>; })}</div>
-                <div className="scenario-note"><span>✦</span><p>Comece pelo básico e avance quando conseguir conduzir a conversa sem correr para o preço.</p></div>
-              </aside>
-
-              <section className="training-workspace panel">
-                {!trainingStarted ? (
-                  <div className="training-empty-state"><span className="empty-icon">◉</span><span className="section-kicker">SIMULAÇÃO PRONTA</span><h2>{currentTrainingScenario.title}</h2><p>{currentTrainingScenario.context}</p><div className="training-objective"><span>OBJETIVO DO TREINO</span><strong>{currentTrainingScenario.objective}</strong></div><div className="training-signal-row">{currentTrainingScenario.signals.slice(0, 3).map((signal) => <span key={signal}>✓ {signal}</span>)}</div><div className="voice-promise"><span>◉</span><div><strong>Treino por fala incluído</strong><small>{voiceSupported ? "Grave, revise a transcrição e ouça o cliente simulado." : "Você poderá usar texto se o navegador não liberar o microfone."}</small></div></div><button className="button primary" onClick={() => startTraining()}>Começar simulação <span>↗</span></button></div>
-                ) : (
-                  <>
-                    <div className="training-session-head"><div><span className="section-kicker">{currentTrainingScenario.tag} · {currentTrainingScenario.level.toUpperCase()}</span><h2>{currentTrainingScenario.title}</h2></div><div className="training-session-actions"><span className={`voice-ready ${voiceSupported ? "ready" : "limited"}`}><span />{voiceSupported ? "voz disponível" : "modo texto"}</span><button className="text-button" onClick={resetTraining}>Encerrar treino <span>×</span></button></div></div>
-                    <div className="training-chat" aria-live="polite">
-                      <div className="training-chat-scroll">
-                        {trainingMessages.map((message, index) => <div className={`training-bubble ${message.role}`} key={`${message.role}-${index}`}><div className="bubble-label"><span>{message.role === "customer" ? "CLIENTE SIMULADO" : "SUA RESPOSTA"}</span>{message.role === "customer" && <button className="speak-button" type="button" onClick={() => speakText(message.text, `customer-${index}`)}>{speakingMessageId === `customer-${index}` ? "Parar áudio" : "Ouvir cliente"} <span>{speakingMessageId === `customer-${index}` ? "■" : "▶"}</span></button>}</div><p>{message.text}</p>{message.audioUrl && <audio className="voice-audio" controls preload="metadata" src={message.audioUrl} aria-label="Ouvir sua resposta gravada" />}</div>)}
-                        {trainingBusy && <div className="training-thinking"><span className="thinking-dot" /><span className="thinking-dot" /><span className="thinking-dot" /> treinador analisando</div>}
-                        <div ref={trainingChatEndRef} aria-hidden="true" />
-                      </div>
-                      <div className="training-composer-shell">
-                        <div className="training-mode-switch" aria-label="Modo de resposta"><button type="button" className={trainingInputMode === "voice" ? "active" : ""} onClick={() => selectTrainingInputMode("voice")} aria-pressed={trainingInputMode === "voice"} disabled={trainingBusy || voiceCapturePending}>◉ Falar</button><button type="button" className={trainingInputMode === "text" ? "active" : ""} onClick={() => selectTrainingInputMode("text")} aria-pressed={trainingInputMode === "text"} disabled={trainingBusy || voiceCapturePending}>Aa Digitar</button></div>
-                        {trainingInputMode === "voice" && <div className="voice-control-panel"><button type="button" className={`voice-record-button ${isRecording ? "recording" : ""}`} onClick={isRecording ? stopVoiceCapture : startVoiceCapture} disabled={trainingBusy || voiceCapturePending} aria-pressed={isRecording}><span className="voice-mic">{isRecording ? "■" : "●"}</span><span>{voiceCapturePending ? "Aguardando microfone…" : isRecording ? `Parar gravação · ${formatVoiceDuration(voiceSeconds)}` : "Gravar resposta"}</span></button><div className="voice-control-copy"><strong>{voiceStatus}</strong><small>{speechSupported ? "A fala é transcrita no navegador e pode ser editada antes do envio." : "Seu navegador não transcreve automaticamente; você ainda pode gravar e digitar a resposta."}</small></div>{voicePreviewUrl && !isRecording && <audio className="voice-preview" controls preload="metadata" src={voicePreviewUrl} aria-label="Prévia da sua resposta gravada" />} {(voicePreviewUrl || voiceTranscript) && !isRecording && <button type="button" className="voice-discard" onClick={discardVoiceDraft}>Refazer <span>↻</span></button>}</div>}
-                        <form className="training-composer" onSubmit={sendTrainingMessage}><textarea value={trainingInput} onChange={(event) => setTrainingInput(event.target.value)} placeholder={trainingInputMode === "voice" ? "Sua transcrição aparece aqui. Revise antes de enviar..." : "Digite como você responderia ao cliente..."} aria-label="Sua resposta para o cliente" disabled={trainingBusy || isRecording || voiceCapturePending} rows={trainingInputMode === "voice" ? 2 : 1} />{voiceInterim && <span className="voice-interim">ouvindo: {voiceInterim}</span>}<button className="button dark" type="submit" disabled={trainingBusy || isRecording || voiceCapturePending || !trainingInput.trim()}>{trainingBusy ? "Analisando" : "Enviar resposta"} <span>↗</span></button></form>
-                      </div>
-                    </div>
-                    <div className="training-session-foot"><span>Regra do treino: não invente medida, valor, estoque ou prazo.</span><span>{trainingTurns} resposta{trainingTurns === 1 ? "" : "s"} enviada{trainingTurns === 1 ? "" : "s"} · melhor neste cenário {trainingStats.scenarioStats[currentTrainingScenario.id]?.best ? `${trainingStats.scenarioStats[currentTrainingScenario.id].best}/10` : "—"}</span></div>
-                  </>
-                )}
-              </section>
-            </div>
-
-            {trainingFeedback && <section className="training-feedback panel" aria-live="polite"><div className="feedback-score"><strong>{trainingFeedback.score}</strong><span>/10</span><small>{trainingFeedback.mode === "contextual" ? "feedback contextual" : "feedback guiado"}</small></div><div className="feedback-main"><span className="section-kicker">LEITURA DA RESPOSTA</span><h2>{trainingFeedback.summary}</h2><div className="feedback-insights"><div><span className="mini-label">TOM DO CLIENTE</span><strong>{trainingFeedback.customerMood}</strong></div><div><span className="mini-label">O QUE FALTA AGORA</span><strong>{trainingFeedback.customerNeed}</strong></div><div><span className="mini-label">LEITURA DO TREINADOR</span><strong>{trainingFeedback.coachNote}</strong></div></div><div className="feedback-columns"><div><span className="mini-label">VOCÊ ACERTOU</span>{trainingFeedback.strengths.map((item) => <p key={item}>✓ {item}</p>)}</div><div><span className="mini-label">PRÓXIMO AJUSTE</span>{trainingFeedback.improvements.map((item) => <p key={item}>→ {item}</p>)}</div></div><div className="feedback-next"><span>PRÓXIMA JOGADA</span><strong>{trainingFeedback.nextMove}</strong></div><div className="feedback-actions"><button className="button dark" onClick={() => startTraining()}>Repetir cenário <span>↻</span></button><button className="text-button" onClick={resetTraining}>Escolher outro cenário <span>→</span></button></div></div></section>}
-
-            {trainingFeedback && <section className="training-coach-detail panel" aria-label="Mapa de competências da resposta"><div className="training-coach-detail-head"><div><span className="section-kicker">DEBRIEF PROFISSIONAL</span><h2>{trainingFeedback.phase}</h2></div><span className="training-coach-mode">{trainingFeedback.mode === "contextual" ? "análise contextual" : "análise guiada"}</span></div><small className="training-coach-average">Média acumulada das habilidades: {Math.round((averageTrainingSkills.acolhimento + averageTrainingSkills.diagnostico + averageTrainingSkills.precisao + averageTrainingSkills.valor + averageTrainingSkills.proximoPasso) / 5)}/10</small><div className="training-skills-grid">{trainingSkillMeta.map((skill) => <div className="training-skill" key={skill.id}><div><strong>{skill.label}</strong><span>{trainingFeedback.skillScores[skill.id]}/10</span></div><small>{skill.hint}</small><div className="training-skill-bar"><span style={{ width: `${trainingFeedback.skillScores[skill.id] * 10}%` }} /></div></div>)}</div><div className="training-reflection-grid"><div><span className="mini-label">PERGUNTA DE REFLEXÃO</span><p>{trainingFeedback.coachQuestion}</p></div><div><span className="mini-label">COMO TENTAR DE NOVO</span><p>{trainingFeedback.retryGuide}</p></div></div></section>}
-
-            <section className="training-rules"><div><span>01</span><strong>Diagnóstico antes do preço</strong><p>Descubra ambiente, objetivo, medida, quantidade e prazo.</p></div><div><span>02</span><strong>Valor com contexto</strong><p>Compare o que está incluso e separe principal, alternativa e “A confirmar”.</p></div><div><span>03</span><strong>Próximo passo claro</strong><p>Todo atendimento termina com ação, responsável e timing definidos.</p></div></section>
+            </section></details></div>
           </div>
         )}
 
         {section === "timing" && (
           <div className="page-content">
-            <div className="section-intro timing-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> RITMO COMERCIAL</span><h1>O retorno certo<br /><em>na hora certa.</em></h1><p>Timing não é pressionar. É agir enquanto você ainda consegue ajudar o cliente a decidir.</p></div><div className="timing-score"><span className="clock-face">◷</span><div><strong>{completedTiming}/06</strong><small>momentos dominados</small></div></div></div>
-            <div className="timing-layout"><div className="timing-rail">{timingSteps.map((step, index) => <button key={step.id} className={`timing-item ${activeTimingStep === index ? "active" : ""} ${doneTiming.includes(step.id) ? "done" : ""}`} onClick={() => setActiveTimingStep(index)}><span className="timing-dot">{doneTiming.includes(step.id) ? "✓" : index + 1}</span><span><small>{step.when}</small><strong>{step.title}</strong></span></button>)}</div><article className="timing-detail panel"><div className="timing-detail-head"><div><span className={`priority-badge ${priorityClass(activeTiming.priority)}`}>{activeTiming.priority} prioridade</span><h2>{activeTiming.title}</h2><p className="when-label">{activeTiming.when}</p></div><span className="timing-number">{String(activeTimingStep + 1).padStart(2, "0")}</span></div><div className="why-row"><span>POR QUE AGORA?</span><p>{activeTiming.why}</p></div><div className="action-row"><span>COMO AGIR</span><p>{activeTiming.action}</p></div><div className="whatsapp-message"><div className="message-head"><span>MODELO DE MENSAGEM</span><button onClick={() => copyMessage(activeTiming.message)}>Copiar <span>⧉</span></button></div><p>{activeTiming.message}</p></div><div className="timing-footer"><label><input type="checkbox" checked={doneTiming.includes(activeTiming.id)} onChange={() => toggleTiming(activeTiming.id)} /><span className="fake-checkbox">✓</span><b>{doneTiming.includes(activeTiming.id) ? "Retorno registrado" : "Marcar retorno como feito"}</b></label><span className="timing-hint">Substitua os campos entre [colchetes]</span></div></article></div><div className="anti-pressure"><span>✦</span><div><strong>Regra de ouro</strong><p>Não use falsa urgência. Use o cronograma real da obra, a necessidade de medida e a disponibilidade confirmada.</p></div></div>
+            <div className="section-intro timing-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> RITMO COMERCIAL</span><h1>Planeje o retorno</h1><p className="module-caption">O motivo certo, no momento em que você ainda pode ajudar.</p><p>Timing não é pressionar. É agir enquanto você ainda consegue ajudar o cliente a decidir.</p></div><div className="timing-score"><span className="clock-face">◷</span><div><strong>{completedTiming}/06</strong><small>momentos dominados</small></div></div></div>
+            <div className="timing-layout timing-workbench"><div className="timing-rail" role="group" aria-label="Momento do retorno">{timingSteps.map((step, index) => <button key={step.id} className={`timing-item ${activeTimingStep === index ? "active" : ""} ${doneTiming.includes(step.id) ? "done" : ""}`} aria-pressed={activeTimingStep === index} onClick={() => setActiveTimingStep(index)}><span className="timing-dot">{doneTiming.includes(step.id) ? "✓" : index + 1}</span><span><small>{step.when}</small><strong>{step.title}</strong></span></button>)}</div><article className="timing-detail panel"><div className="timing-detail-head"><div><span className={`priority-badge ${priorityClass(activeTiming.priority)}`}>{activeTiming.priority} prioridade</span><h2>{activeTiming.title}</h2><p className="when-label">{activeTiming.when}</p></div><span className="timing-number">{String(activeTimingStep + 1).padStart(2, "0")}</span></div><div className="why-row"><span>POR QUE AGORA?</span><p>{activeTiming.why}</p></div><div className="action-row"><span>COMO AGIR</span><p>{activeTiming.action}</p></div><div className="whatsapp-message"><div className="message-head"><span>MODELO DE MENSAGEM</span><button onClick={() => copyMessage(activeTiming.message)}>Copiar <span>⧉</span></button></div><p>{activeTiming.message}</p></div><div className="timing-footer"><label><input type="checkbox" checked={doneTiming.includes(activeTiming.id)} onChange={() => toggleTiming(activeTiming.id)} /><span className="fake-checkbox">✓</span><b>{doneTiming.includes(activeTiming.id) ? "Retorno registrado" : "Marcar retorno como feito"}</b></label><span className="timing-hint">Substitua os campos entre [colchetes]</span></div></article></div><div className="anti-pressure"><span>✦</span><div><strong>Regra de ouro</strong><p>Não use falsa urgência. Use o cronograma real da obra, a necessidade de medida e a disponibilidade confirmada.</p></div></div>
           </div>
         )}
 
         {section === "messages" && (
           <div className="page-content">
-            <div className="section-intro messages-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> CENTRAL DE MENSAGENS</span><h1>{messageAudience === "Prestador" ? <>Uma boa apresentação.<br /><em>Para abrir parcerias.</em></> : <>Uma mensagem certa.<br /><em>Para cada linha.</em></>}</h1><p>{messageAudience === "Prestador" ? "Escolha com quem vai falar. O texto mantém o cuidado necessário com empresas e usa uma linguagem mais próxima com prestadores de serviço." : "Monte uma abertura curta para WhatsApp ou áudio, com o produto, o ambiente, o objetivo e a próxima pergunta já organizados."}</p></div><div className="message-count"><strong>41</strong><span>anos para transmitir confiança</span><small>85 cidades atendidas</small></div></div>
+            <div className="section-intro messages-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> CENTRAL DE MENSAGENS</span><h1>Estúdio de mensagens</h1><p className="module-caption">Prepare o contexto. Confira o texto. Copie quando estiver pronto.</p><p>{messageAudience === "Prestador" ? "Escolha com quem vai falar. O texto mantém o cuidado necessário com empresas e usa uma linguagem mais próxima com prestadores de serviço." : "Monte uma abertura curta para WhatsApp ou áudio, com o produto, o ambiente, o objetivo e a próxima pergunta já organizados."}</p></div><div className="message-count"><strong>41</strong><span>anos para transmitir confiança</span><small>85 cidades atendidas</small></div></div>
 
+            <nav className="workbench-tabs" aria-label="Etapas da mensagem">{([["compose", "01", "Contexto"], ["preview", "02", "Mensagem pronta"], ["examples", "03", "Modelos"]] as const).map(([view, number, text]) => <button key={view} type="button" className={messageView === view ? "active" : ""} aria-pressed={messageView === view} onClick={() => setMessageView(view)}><span>{number}</span><strong>{text}</strong></button>)}</nav>
+            {messageView === "compose" && <>
             <section className="message-audience-switch panel" aria-label="Escolher destinatário da mensagem"><div><span className="section-kicker">QUEM VAI RECEBER?</span><h2>Separe atendimento de prospecção</h2><p>Os dados de cliente e prestador ficam organizados em planejadores diferentes.</p></div><div className="message-audience-options"><button type="button" className={messageAudience === "Cliente" ? "active" : ""} aria-pressed={messageAudience === "Cliente"} onClick={() => setMessageAudience("Cliente")}><span>01</span><strong>Cliente</strong><small>Atendimento, produto e orçamento</small></button><button type="button" className={messageAudience === "Prestador" ? "active partner" : "partner"} aria-pressed={messageAudience === "Prestador"} onClick={() => setMessageAudience("Prestador")}><span>02</span><strong>Prestador / parceiro</strong><small>Apresentação e início de parceria</small></button></div></section>
 
             <section className={`message-trust panel ${messageAudience === "Prestador" ? "partner" : ""}`}><div><span className="message-trust-icon">✓</span><div><strong>{messageAudience === "Prestador" ? (providerProfile === "Empresa" ? "Formal sem parecer distante" : "Próximo sem perder o respeito") : "Prova institucional sem discurso pesado"}</strong><p>{messageAudience === "Prestador" ? (providerProfile === "Empresa" ? "Diga quem você é, explique como pode ajudar e termine com uma pergunta fácil de responder." : "Use uma linguagem do dia a dia, seja educado e deixe claro que o contato pode ajudar nas próximas obras.") : "A mensagem pode ressaltar experiência, qualidade e garantia — depois volta para a necessidade real do cliente."}</p></div></div><div className="message-trust-points"><span>41 anos</span><span>85 cidades</span><span>{messageAudience === "Prestador" ? "Portfólio" : "Qualidade"}</span><span>{messageAudience === "Prestador" ? "Apoio técnico" : "Garantia da linha"}</span></div></section>
             {messageAudience === "Prestador" && <div className={`provider-contact-note ${providerProfile === "Empresa" ? "formal" : "informal"}`}><span>✦</span><p><strong>{providerProfile === "Empresa" ? "Contato com empresas:" : "Contato com prestadores de serviço:"}</strong> {providerProfile === "Empresa" ? "use o nome da empresa quando souber. Se ainda não tiver o contato de compras ou obras, peça essa orientação com educação e sem tentar apresentar tudo de uma vez." : "fale como você falaria com um profissional da região: direto, educado e sem gírias. A primeira mensagem só precisa abrir a conversa."}</p></div>}
 
-            <div className="message-layout">
-              <section className="panel message-form-panel">
+            </>}
+            <div className="message-layout message-workbench">
+              {messageView === "compose" && <section className="panel message-form-panel">
                 <div className="panel-heading"><div><span className="section-kicker">PLANEJADOR</span><h2>{messageAudience === "Prestador" ? "Monte sua apresentação" : "Preencha em menos de um minuto"}</h2></div><span className="planner-live"><span /> ao vivo</span></div>
                 {messageAudience === "Prestador" && <div className="provider-profile-switch"><span className="section-kicker">TIPO DE APRESENTAÇÃO</span><div className="provider-profile-options"><button type="button" className={providerProfile === "Empresa" ? "active formal" : "formal"} aria-pressed={providerProfile === "Empresa"} onClick={() => selectProviderProfile("Empresa")}><span>01</span><div><strong>Empresas</strong><small>Cordial, profissional e sem cara de texto pronto</small></div></button><button type="button" className={providerProfile === "Prestador de Serviço" ? "active informal" : "informal"} aria-pressed={providerProfile === "Prestador de Serviço"} onClick={() => selectProviderProfile("Prestador de Serviço")}><span>02</span><div><strong>Prestador de Serviço</strong><small>Direto, respeitoso e com linguagem do dia a dia</small></div></button></div></div>}
                 <div className="message-form-grid">
@@ -4394,19 +3807,19 @@ export default function Home() {
                   <label><span>Tom da mensagem</span><select value={messageTone} onChange={(event) => setMessageTone(event.target.value as QuickMessageTone)}><option>Consultivo</option><option>Direto</option><option>Próximo</option></select></label>
                 </div>
                 <div className="message-proof-options"><span className="section-kicker">O QUE RESSALTAR</span><label><input type="checkbox" checked={messageProof.company} onChange={(event) => setMessageProof((current) => ({ ...current, company: event.target.checked }))} /><span className="fake-checkbox">✓</span>41 anos e 85 cidades</label><label><input type="checkbox" checked={messageProof.quality} onChange={(event) => setMessageProof((current) => ({ ...current, quality: event.target.checked }))} /><span className="fake-checkbox">✓</span>{messageAudience === "Prestador" ? "Portfólio de portas e esquadrias" : "Qualidade"}</label><label><input type="checkbox" checked={messageProof.guarantee} onChange={(event) => setMessageProof((current) => ({ ...current, guarantee: event.target.checked }))} /><span className="fake-checkbox">✓</span>{messageAudience === "Prestador" ? "Apoio na especificação" : "Garantia da linha"}</label></div>
-              </section>
+              <div className="workbench-next"><button className="button primary" type="button" onClick={() => setMessageView("preview")}>Ver mensagem pronta <WorkspaceIcon name="arrow" /></button></div></section>}
 
-              <section className="panel message-preview-panel">
+              {messageView === "preview" && <section className="panel message-preview-panel">
                 <div className="message-preview-head"><div><span className="section-kicker">PRÉVIA PRONTA</span><h2>{messageAudience === "Prestador" ? (providerProfile === "Empresa" ? (messageChannel === "Áudio" ? "Apresentação formal para falar" : "Apresentação formal para enviar") : (messageChannel === "Áudio" ? "Apresentação próxima para falar" : "Apresentação próxima para enviar")) : (messageChannel === "Áudio" ? "Roteiro para falar" : "Mensagem para enviar")}</h2></div><div className="message-preview-actions"><button className="copy-button" onClick={() => speakText(quickMessage, "quick-message")}>{speakingMessageId === "quick-message" ? "Parar áudio" : "Ouvir"} <span>{speakingMessageId === "quick-message" ? "■" : "▶"}</span></button><button className="copy-button" onClick={() => copyMessage(quickMessage, messageChannel === "Áudio" ? "Roteiro de áudio" : messageAudience === "Prestador" ? "Apresentação" : "Mensagem")}>Copiar {messageChannel === "Áudio" ? "roteiro" : "mensagem"} <span>⧉</span></button></div></div>
                 <div className={`message-preview-bubble ${messageChannel === "Áudio" ? "audio" : ""} ${messageAudience === "Prestador" ? "partner" : ""} ${messageAudience === "Prestador" && providerProfile === "Empresa" ? "formal" : ""}`} aria-live="polite"><div className="preview-label"><span>{messageChannel === "Áudio" ? (messageAudience === "Prestador" ? `${providerProfile.toUpperCase()} · GUIA DE ÁUDIO` : "GUIA DE ÁUDIO") : messageAudience === "Prestador" ? `${providerProfile.toUpperCase()} · WHATSAPP` : "WHATSAPP"}</span><span>{messageTone.toUpperCase()}</span></div><p>{quickMessage}</p></div>
                 <div className="message-next"><span className="mini-label">POR QUE FUNCIONA</span><p>{messageAudience === "Prestador" ? (providerProfile === "Empresa" ? "A mensagem é profissional, mas não fria: apresenta a Mult Portas, mostra utilidade e facilita o encaminhamento para a pessoa certa." : "Parece uma conversa de verdade: é respeitosa, explica como você pode ajudar e termina com uma pergunta simples.") : "Apresenta a linha, transmite confiança e termina com uma pergunta objetiva. Assim a conversa continua humana, sem parecer uma resposta automática."}</p></div>
                 <div className="message-checklist"><span className="mini-label">ANTES DE ENVIAR</span><div>{messageAudience === "Prestador" ? (providerProfile === "Empresa" ? <><span>✓ confirme o nome da empresa</span><span>✓ identifique o segmento</span><span>✓ procure o responsável certo</span></> : <><span>✓ confirme o nome</span><span>✓ cite a região</span><span>✓ seja próximo sem usar gírias</span></>) : <><span>✓ cite o ambiente</span><span>✓ adapte o objetivo</span><span>✓ confirme medida, modelo e garantia</span></>}</div></div>
                 <div className="message-pending"><span className="mini-label">{messageAudience === "Prestador" ? "CONFIRME DEPOIS DO PRIMEIRO CONTATO" : "AINDA PENDENTE NO ATENDIMENTO"}</span><p>{messagePendingFields.map((field, index) => <span key={field}>A confirmar: {field}{index < messagePendingFields.length - 1 ? " · " : ""}</span>)}</p></div>
                 <button className="button dark full" onClick={() => copyMessage(quickMessage, messageChannel === "Áudio" ? "Roteiro de áudio" : messageAudience === "Prestador" ? "Apresentação" : "Mensagem")}>{messageChannel === "Áudio" ? "Copiar roteiro de áudio" : messageAudience === "Prestador" ? "Copiar apresentação" : "Copiar para o WhatsApp"} <span>⧉</span></button>
-              </section>
+              <button className="workbench-back" type="button" onClick={() => setMessageView("compose")}>← Editar contexto da mensagem</button></section>}
             </div>
 
-            <section className="message-examples"><div className="section-intro-mini"><span className="section-kicker">{messageAudience === "Prestador" ? `${providerProfile === "Empresa" ? "MODELOS PARA FALAR COM EMPRESAS" : "MODELOS PARA FALAR COM PRESTADORES DE SERVIÇO"}` : "ABERTURAS QUE PODEM SER ADAPTADAS"}</span><h2>{messageAudience === "Prestador" ? (providerProfile === "Empresa" ? "Mensagens profissionais que ainda parecem escritas por uma pessoa." : "Mensagens simples, respeitosas e prontas para usar.") : "Comece simples. Personalize na resposta."}</h2></div><div className="message-example-grid">{(messageAudience === "Prestador" ? providerExampleChoices : openingRecommendations.slice(0, 4)).map((item) => <article key={item.id}><span>{item.tag}</span><strong>{item.title}</strong><p>{item.message}</p><button className="copy-button" onClick={() => copyMessage(item.message, messageAudience === "Prestador" ? "Apresentação" : "Exemplo")}>{messageAudience === "Prestador" ? "Copiar apresentação" : "Copiar exemplo"} <span>⧉</span></button></article>)}</div></section>
+            {messageView === "examples" && <section className="message-examples"><div className="section-intro-mini"><span className="section-kicker">{messageAudience === "Prestador" ? `${providerProfile === "Empresa" ? "MODELOS PARA FALAR COM EMPRESAS" : "MODELOS PARA FALAR COM PRESTADORES DE SERVIÇO"}` : "ABERTURAS QUE PODEM SER ADAPTADAS"}</span><h2>{messageAudience === "Prestador" ? (providerProfile === "Empresa" ? "Mensagens profissionais que ainda parecem escritas por uma pessoa." : "Mensagens simples, respeitosas e prontas para usar.") : "Comece simples. Personalize na resposta."}</h2></div><div className="message-example-grid">{(messageAudience === "Prestador" ? providerExampleChoices : openingRecommendations.slice(0, 4)).map((item) => <article key={item.id}><span>{item.tag}</span><strong>{item.title}</strong><p>{item.message}</p><button className="copy-button" onClick={() => copyMessage(item.message, messageAudience === "Prestador" ? "Apresentação" : "Exemplo")}>{messageAudience === "Prestador" ? "Copiar apresentação" : "Copiar exemplo"} <span>⧉</span></button></article>)}</div></section>}
           </div>
         )}
 
@@ -4415,20 +3828,21 @@ export default function Home() {
             <div className="section-intro fair-intro">
               <div>
                 <span className="eyebrow"><span className="eyebrow-line" /> CONVITES DO FEIRÃO</span>
-                <h1>Convide com atenção.<br /><em>Sem parecer mensagem em massa.</em></h1>
+                <h1>Convites do Feirão</h1><p className="module-caption">Personalize a abordagem e confira os dados da campanha.</p>
                 <p>Escolha o contexto do cliente, personalize o interesse e copie uma mensagem acolhedora para WhatsApp ou um roteiro natural para áudio.</p>
               </div>
-              <div className="fair-date-card"><strong>{(fairEventDate.trim() || "sábado, 29/08").replace(/^sábado,\s*/i, "")}</strong><span>{(fairEventDate.trim() || "sábado, 29/08").split(",")[0] || "Feirão"}</span><small>{fairEventTime.trim() || "das 9h às 17h"}</small></div>
+              <div className="fair-date-card"><strong>{fairDateLabel}</strong><span>{fairWeekdayLabel}</span><small>{fairEventTime.trim() || "Horário a confirmar"}</small></div>
             </div>
 
-            <section className="panel fair-promise">
+                        <nav className="workbench-tabs" aria-label="Etapas do convite">{([["compose", "01", "Contexto"], ["preview", "02", "Convite pronto"], ["examples", "03", "Modelos"]] as const).map(([view, number, text]) => <button key={view} type="button" className={fairView === view ? "active" : ""} aria-pressed={fairView === view} onClick={() => setFairView(view)}><span>{number}</span><strong>{text}</strong></button>)}</nav>
+{fairView === "compose" && <details className="module-reference fair-instructions"><summary>Como montar um convite <span>+</span></summary><section className="panel fair-promise">
               <div className="fair-promise-icon">✦</div>
               <div><span className="section-kicker">MONTAGEM RÁPIDA</span><h2>Uma abordagem certa para cada momento do cliente</h2><p>A mensagem muda o contexto sem inventar informações, pressionar ou cobrar resposta. Você só confere os dados e envia.</p></div>
               <div className="fair-promise-points"><span>7 perfis</span><span>144 variações por opção</span><span>WhatsApp</span><span>Áudio</span><span>Sem pressão</span></div>
-            </section>
+            </section></details>}
 
-            <div className="fair-layout">
-              <section className="panel fair-builder-panel">
+            <div className="fair-layout fair-workbench">
+              {fairView === "compose" && <section className="panel fair-builder-panel">
                 <div className="panel-heading"><div><span className="section-kicker">PERSONALIZAÇÃO</span><h2>Monte o convite em menos de um minuto</h2></div><span className="planner-live"><span /> ao vivo</span></div>
 
                 <div className="fair-profile-picker">
@@ -4450,30 +3864,32 @@ export default function Home() {
                 <div className="fair-event-settings">
                   <div><span className="section-kicker">DADOS DO FEIRÃO</span><small>Edite quando houver uma nova campanha.</small></div>
                   <div className="fair-event-grid">
-                    <label><span>Data</span><input value={fairEventDate} onChange={(event) => setFairEventDate(event.target.value)} placeholder="Ex.: sábado, 29/08" /></label>
+                    <label><span>Data</span><input value={fairEventDate} onChange={(event) => setFairEventDate(event.target.value)} placeholder="Ex.: sábado, DD/MM" /></label>
                     <label><span>Horário</span><input value={fairEventTime} onChange={(event) => setFairEventTime(event.target.value)} placeholder="Ex.: das 9h às 17h" /></label>
                     <label><span>Cidade</span><input value={fairCity} onChange={(event) => setFairCity(event.target.value)} placeholder="Ex.: Araraquara" /></label>
-                    <label><span>Condição principal</span><input value={fairDiscount} onChange={(event) => setFairDiscount(event.target.value)} placeholder="Ex.: até 60% OFF" /></label>
+                    <label><span>Condição principal</span><input value={fairDiscount} onChange={(event) => setFairDiscount(event.target.value)} placeholder="Ex.: até XX% OFF" /></label>
                   </div>
                 </div>
 
-                <div className={`fair-emoji-control ${fairChannel === "Áudio" ? "disabled" : ""}`}><div><span className="mini-label">EMOJIS NA MENSAGEM</span><small>{fairChannel === "Áudio" ? "O roteiro de áudio fica limpo automaticamente." : fairEmojiModes.find((mode) => mode.id === fairEmojiMode)?.description}</small></div><div className="fair-emoji-options" role="group" aria-label="Quantidade de emojis">{fairEmojiModes.map((mode) => <button key={mode.id} type="button" disabled={fairChannel === "Áudio"} className={fairEmojiMode === mode.id ? "active" : ""} aria-pressed={fairEmojiMode === mode.id} onClick={() => setFairEmojiMode(mode.id as FairEmojiMode)}>{mode.label}</button>)}</div></div>
-              </section>
+                {!fairDetailsReady && <div className="message-pending" role="status"><span className="mini-label">DADOS OBRIGATÓRIOS PENDENTES</span><p>{fairIncompleteMessage}</p></div>}
 
-              <section className="panel fair-preview-panel">
-                <div className="message-preview-head"><div><span className="section-kicker">CONVITE PRONTO</span><h2>{fairChannel === "Áudio" ? "Roteiro natural para falar" : "Mensagem pronta para enviar"}</h2></div><div className="message-preview-actions"><button className="copy-button" type="button" onClick={() => speakText(fairMessage, "fair-message")}>{speakingMessageId === "fair-message" ? "Parar áudio" : "Ouvir"} <span>{speakingMessageId === "fair-message" ? "■" : "▶"}</span></button><button className="copy-button" type="button" onClick={() => copyMessage(fairMessage, "Convite do Feirão")}>Copiar <span>⧉</span></button></div></div>
+                <div className={`fair-emoji-control ${fairChannel === "Áudio" ? "disabled" : ""}`}><div><span className="mini-label">EMOJIS NA MENSAGEM</span><small>{fairChannel === "Áudio" ? "O roteiro de áudio fica limpo automaticamente." : fairEmojiModes.find((mode) => mode.id === fairEmojiMode)?.description}</small></div><div className="fair-emoji-options" role="group" aria-label="Quantidade de emojis">{fairEmojiModes.map((mode) => <button key={mode.id} type="button" disabled={fairChannel === "Áudio"} className={fairEmojiMode === mode.id ? "active" : ""} aria-pressed={fairEmojiMode === mode.id} onClick={() => setFairEmojiMode(mode.id as FairEmojiMode)}>{mode.label}</button>)}</div></div>
+              <div className="workbench-next"><button className="button primary" type="button" onClick={() => setFairView("preview")}>Ver convite pronto <WorkspaceIcon name="arrow" /></button></div></section>}
+
+              {fairView === "preview" && <section className="panel fair-preview-panel">
+                <div className="message-preview-head"><div><span className="section-kicker">{fairDetailsReady ? "CONVITE PRONTO" : "DADOS PENDENTES"}</span><h2>{fairDetailsReady ? (fairChannel === "Áudio" ? "Roteiro natural para falar" : "Mensagem pronta para enviar") : "Complete os dados do Feirão"}</h2></div><div className="message-preview-actions"><button className="copy-button" type="button" disabled={!fairDetailsReady} onClick={() => speakText(fairMessage, "fair-message")}>{speakingMessageId === "fair-message" ? "Parar áudio" : "Ouvir"} <span>{speakingMessageId === "fair-message" ? "■" : "▶"}</span></button><button className="copy-button" type="button" disabled={!fairDetailsReady} onClick={() => copyMessage(fairMessage, "Convite do Feirão")}>Copiar <span>⧉</span></button></div></div>
                 <div key={fairVariation} className={`fair-preview-bubble ${fairChannel === "Áudio" ? "audio" : ""}`} aria-live="polite"><div className="preview-label"><span>{fairChannel.toUpperCase()} · {fairClientProfiles.find((profile) => profile.id === fairProfileId)?.shortLabel.toUpperCase()}</span><span>{fairToneOptions.find((tone) => tone.id === fairTone)?.label.toUpperCase()}</span></div><p>{fairMessage}</p></div>
-                <div className="fair-randomizer"><div><span className="mini-label">VARIAÇÃO INSTANTÂNEA</span><p>Troque a redação sem alterar cliente, produto ou dados do Feirão.</p></div><button className="fair-randomize-button" type="button" onClick={randomizeFairMessage} aria-label="Gerar outra versão do convite"><span aria-hidden="true">↻</span><span><strong>Gerar outra versão</strong><small>Versão {fairVariation + 1} de {FAIR_VARIATION_COUNT}</small></span></button></div>
+                <div className="fair-randomizer"><div><span className="mini-label">VARIAÇÃO INSTANTÂNEA</span><p>Troque a redação sem alterar cliente, produto ou dados do Feirão.</p></div><button className="fair-randomize-button" type="button" disabled={!fairDetailsReady} onClick={randomizeFairMessage} aria-label="Gerar outra versão do convite"><span aria-hidden="true">↻</span><span><strong>Gerar outra versão</strong><small>Versão {fairVariation + 1} de {FAIR_VARIATION_COUNT}</small></span></button></div>
                 <div className="message-next"><span className="mini-label">POR QUE FUNCIONA</span><p>{fairClientProfiles.find((profile) => profile.id === fairProfileId)?.description} O convite apresenta a condição com clareza e termina com uma pergunta fácil de responder.</p></div>
                 <div className="fair-checklist"><span className="mini-label">ANTES DE ENVIAR</span><div><span>✓ confirme nome e interesse</span><span>✓ confira data e horário</span><span>✓ mantenha “até” no desconto</span><span>✓ envie sem cobrar resposta</span></div></div>
-                <button className="button dark full" type="button" onClick={() => copyMessage(fairMessage, fairChannel === "Áudio" ? "Roteiro do Feirão" : "Convite do Feirão")}>{fairChannel === "Áudio" ? "Copiar roteiro de áudio" : "Copiar para o WhatsApp"} <span>⧉</span></button>
-              </section>
+                <button className="button dark full" type="button" disabled={!fairDetailsReady} onClick={() => copyMessage(fairMessage, fairChannel === "Áudio" ? "Roteiro do Feirão" : "Convite do Feirão")}>{fairChannel === "Áudio" ? "Copiar roteiro de áudio" : "Copiar para o WhatsApp"} <span>⧉</span></button>
+              <button className="workbench-back" type="button" onClick={() => setFairView("compose")}>← Editar cliente e campanha</button></section>}
             </div>
 
-            <section className="fair-library">
-              <div className="section-intro-mini"><span className="section-kicker">MODELOS POR TIPO DE CLIENTE</span><h2>Sete convites prontos, já com os dados preenchidos.</h2><p>Os modelos abaixo acompanham o nome, o interesse, o canal, o tom e as informações do Feirão escolhidas acima.</p></div>
-              <div className="fair-template-grid">{fairProfileMessages.map((item) => <article key={item.id} className={fairProfileId === item.id ? "active" : ""}><div className="fair-template-head"><span>{item.shortLabel}</span><button type="button" onClick={() => setFairProfileId(item.id as FairProfileId)}>Usar modelo <span>→</span></button></div><strong>{item.label}</strong><p>{item.message}</p><button className="copy-button" type="button" onClick={() => copyMessage(item.message, `Convite ${item.shortLabel}`)}>Copiar convite <span>⧉</span></button></article>)}</div>
-            </section>
+            {fairView === "examples" && <section className="fair-library">
+              <div className="section-intro-mini"><span className="section-kicker">MODELOS POR TIPO DE CLIENTE</span><h2>{fairDetailsReady ? "Sete convites prontos, já com os dados preenchidos." : "Complete os dados para liberar os sete convites."}</h2><p>Os modelos abaixo acompanham o nome, o interesse, o canal, o tom e as informações do Feirão escolhidas acima.</p></div>
+              <div className="fair-template-grid">{fairProfileMessages.map((item) => <article key={item.id} className={fairProfileId === item.id ? "active" : ""}><div className="fair-template-head"><span>{item.shortLabel}</span><button type="button" onClick={() => { setFairProfileId(item.id as FairProfileId); setFairView("preview"); }}>Usar modelo <span>→</span></button></div><strong>{item.label}</strong><p>{item.message}</p><button className="copy-button" type="button" disabled={!fairDetailsReady} onClick={() => copyMessage(item.message, `Convite ${item.shortLabel}`)}>Copiar convite <span>⧉</span></button></article>)}</div>
+            </section>}
           </div>
         )}
 
@@ -4482,18 +3898,13 @@ export default function Home() {
             <div className="section-intro factory-intro">
               <div>
                 <span className="eyebrow"><span className="eyebrow-line" /> REQUISIÇÃO TÉCNICA · USO INTERNO</span>
-                <h1>Monte o Kit Porta.<br /><em>Envie sem ruído.</em></h1>
+                <h1>Requisição de fábrica</h1><p className="module-caption">Monte os kits, revise as características e prepare o Excel.</p>
                 <p>Uma linha por Kit Porta Dalcomad. Preencha somente as características aplicáveis, mantenha o que ainda falta como “A confirmar” e exporte o arquivo quando estiver pronto.</p>
               </div>
               <div className="factory-count"><strong>{filledFactoryItems.length}</strong><span>{filledFactoryItems.length === 1 ? "item enviado" : "itens enviados"}</span><small>Uma linha por orçamento encaminhado</small></div>
             </div>
 
-            <section className="factory-rules" aria-label="Regras da requisição">
-              <div><span>01</span><strong>Uma linha por kit</strong><p>Separe cada Kit Porta Dalcomad.</p></div>
-              <div><span>02</span><strong>Consulta técnica</strong><p>Esta área não substitui o orçamento comercial.</p></div>
-              <div><span>03</span><strong>Sem lacunas inventadas</strong><p>Use “A confirmar” ou deixe em branco.</p></div>
-              <div><span>04</span><strong>Excel em um clique</strong><p>O arquivo leva as linhas preenchidas e as listas.</p></div>
-            </section>
+
 
             <section className="panel factory-workspace">
               <div className="factory-toolbar">
@@ -4523,10 +3934,10 @@ export default function Home() {
                   <div className="factory-step-counter"><strong>{String(factoryWizardStep + 1).padStart(2, "0")}</strong><span>/ {String(factoryWizardSteps.length).padStart(2, "0")}</span></div>
                 </div>
                 <div className="factory-progress" aria-hidden="true"><span style={{ width: `${factoryWizardProgress}%` }} /></div>
-                <div className="factory-step-tabs" aria-label="Etapas para montar o kit">
+                <div className="factory-build-grid"><div className="factory-step-tabs" aria-label="Etapas para montar o kit">
                   {factoryWizardSteps.map((step, index) => <button key={step.key} type="button" aria-current={factoryWizardStep === index ? "step" : undefined} className={factoryWizardStep === index ? "active" : factoryWizardDraft[step.key].trim() ? "done" : ""} onClick={() => setFactoryWizardStep(index)}><b>{String(index + 1).padStart(2, "0")}</b><span>{step.label}</span></button>)}
                 </div>
-                <div className="factory-locator-body">
+                <div className="factory-build-main"><div className="factory-locator-body">
                   <div className="factory-locator-copy"><span className="section-kicker">ETAPA {String(factoryWizardStep + 1).padStart(2, "0")}</span><h4>{activeFactoryWizardStep.title}</h4><p>{activeFactoryWizardStep.hint}</p></div>
                   <div className="factory-locator-input-wrap">
                     <label className="factory-locator-field"><span>{activeFactoryWizardStep.label}{activeFactoryWizardStep.optional ? " · opcional" : ""}</span>{activeFactoryWizardUsesSelect ? <select className="factory-locator-select" value={factoryWizardDraft[activeFactoryWizardStep.key]} onChange={(event) => updateFactoryWizard(activeFactoryWizardStep.key, event.target.value)} aria-label={`Etapa ${activeFactoryWizardStep.label}`} autoFocus><option value="">Selecione {activeFactoryWizardStep.label.toLocaleLowerCase("pt-BR")}</option>{activeFactoryWizardOptions.map((option) => <option key={option} value={option}>{option}</option>)}<option value="A confirmar">A confirmar</option></select> : <input value={factoryWizardDraft[activeFactoryWizardStep.key]} onChange={(event) => updateFactoryWizard(activeFactoryWizardStep.key, event.target.value)} placeholder={activeFactoryWizardStep.placeholder} list={activeFactoryWizardStep.listId} inputMode={activeFactoryWizardStep.key === "priceWithoutLock" || activeFactoryWizardStep.key === "priceWithLock" ? "decimal" : undefined} autoComplete="off" aria-label={`Etapa ${activeFactoryWizardStep.label}`} autoFocus />}</label>
@@ -4538,6 +3949,7 @@ export default function Home() {
                 </div>
                 <div className="factory-locator-summary" aria-live="polite"><span className="mini-label">PRÉVIA DO KIT · DALCOMAD · KIT PORTA · ABRIR</span><div>{factoryWizardSteps.map((step) => <span key={step.key} className={factoryWizardDraft[step.key].trim() ? "filled" : ""}><b>{step.label}</b>{factoryWizardDraft[step.key].trim() || (step.optional ? "Opcional" : "—")}</span>)}</div></div>
                 <div className="factory-locator-actions"><button className="text-button" type="button" onClick={resetFactoryWizard}>{editingFactoryItemId ? "Cancelar edição" : "Limpar montador"}</button><div><button className="button light" type="button" onClick={goToPreviousFactoryWizardStep} disabled={factoryWizardStep === 0}>← Voltar</button>{factoryWizardStep < factoryWizardSteps.length - 1 ? <button className="button dark" type="button" onClick={goToNextFactoryWizardStep}>Próxima etapa <span>→</span></button> : <button className="button primary" type="button" onClick={addFactoryWizardItem}>{editingFactoryItemId ? "Salvar alterações" : "Enviar kit para a requisição"} <span>↗</span></button>}</div></div>
+                </div></div>
               </section>
 
               <div className="factory-submission-note" role="status" aria-live="polite">
@@ -4574,43 +3986,59 @@ export default function Home() {
             <datalist id="factory-lines">{factoryListOptions.lines.map((item) => <option key={item} value={item} />)}</datalist>
             <datalist id="factory-finishes">{factoryListOptions.finishes.map((item) => <option key={item} value={item} />)}</datalist>
             <datalist id="factory-fillings">{factoryListOptions.fillings.map((item) => <option key={item} value={item} />)}</datalist>
+            <details className="module-reference"><summary>Regras da requisição técnica <span>+</span></summary><section className="factory-rules" aria-label="Regras da requisição">
+              <div><span>01</span><strong>Uma linha por kit</strong><p>Separe cada Kit Porta Dalcomad.</p></div>
+              <div><span>02</span><strong>Consulta técnica</strong><p>Esta área não substitui o orçamento comercial.</p></div>
+              <div><span>03</span><strong>Sem lacunas inventadas</strong><p>Use “A confirmar” ou deixe em branco.</p></div>
+              <div><span>04</span><strong>Excel em um clique</strong><p>O arquivo leva as linhas preenchidas e as listas.</p></div>
+            </section></details>
           </div>
         )}
 
         {section === "catalog" && (
-          <div className="page-content">
-            <div className="section-intro catalog-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> INTELIGÊNCIA DE PRODUTO</span><h1>Catálogo de decisão,<br /><em>não de confusão.</em></h1><p>Pesquise por marca, família ou modelo. Use o argumento e confira os pontos técnicos antes de prometer.</p></div><div className="catalog-count"><strong>{catalogItems.length}</strong><span>fichas comerciais</span><small>{studiedCatalogCount} catálogos · {studiedBrandCount} marcas</small></div></div>
-            <div className="brand-tabs">{(Object.keys(brandData) as BrandId[]).map((id) => <button key={id} className={brand === id ? "active" : ""} onClick={() => selectBrand(id)}><span className="brand-tab-mark" style={{ background: brandData[id].accent }} /> <strong>{brandData[id].short}</strong><small>{brandData[id].descriptor}</small></button>)}</div>
-            <div className="brand-profile panel"><div className="brand-profile-main"><div className="profile-orb" style={{ background: currentBrand.accent }}><span>{currentBrand.short.slice(0, 2).toUpperCase()}</span></div><div><span className="section-kicker">{currentBrand.catalog}</span><h2>{currentBrand.name}</h2><p>{currentBrand.summary}</p><a className="official-link" href={currentBrand.official} target="_blank" rel="noreferrer">Abrir canal oficial <span>↗</span></a></div></div><div className="profile-columns"><div><span className="mini-label">INDICAR QUANDO</span>{currentBrand.when.map((item) => <span className="profile-tag" key={item}>+ {item}</span>)}</div><div><span className="mini-label">NÃO ESQUECER</span>{currentBrand.guardrails.map((item) => <p className="guardrail" key={item}>✓ {item}</p>)}</div></div></div>
-            {currentBrand.documents?.length ? <section className="catalog-documents panel" aria-label={`Catálogos em PDF de ${currentBrand.short}`}><div className="catalog-documents-heading"><div><span className="section-kicker">ARQUIVOS PARA CONSULTA</span><h2>Catálogos completos em PDF</h2></div><span>{currentBrand.documents.length} arquivos</span></div><div className="catalog-document-grid">{currentBrand.documents.map((document, index) => <a className="catalog-document-card" href={document.href} target="_blank" rel="noreferrer" key={document.href}><div><span>{String(index + 1).padStart(2, "0")}</span><strong>{document.title}</strong></div><p>{document.description}</p><small>{document.pages} páginas <b>Abrir PDF ↗</b></small></a>)}</div></section> : null}
-            <div className="catalog-tools"><div className="search-box"><span>⌕</span><input value={catalogSearch} onChange={(event) => setCatalogSearch(event.target.value)} placeholder={`Pesquisar em ${currentBrand.short}...`} aria-label="Pesquisar no catálogo" /></div><select value={catalogFamily} onChange={(event) => setCatalogFamily(event.target.value)} aria-label="Filtrar família">{families.map((family) => <option key={family}>{family}</option>)}</select><span className="result-count">{filteredCatalog.length} resultados</span></div>
-            {filteredCatalog.length > 0 ? <div className="catalog-grid">{filteredCatalog.map((item) => <article className="catalog-card" key={item.id}><div className="card-meta"><span className="family-badge">{item.family}</span><span className="source-dot" title={item.source}>●</span></div><h3>{item.title}</h3>{item.code && <div className="catalog-code">{item.code}</div>}<p>{item.spec}</p><div className="card-bottom"><span>Indicar para <strong>{item.bestFor.split(",")[0]}</strong></span><button type="button" aria-label={`Abrir ficha de ${item.title}`} onClick={(event) => { catalogTriggerRef.current = event.currentTarget; setSelectedCatalog(item); }}>Ver ficha <span>→</span></button></div></article>)}</div> : <div className="empty-state catalog-empty"><strong>Nenhuma ficha encontrada.</strong><span>Revise o termo ou limpe os filtros para ver todas as opções desta marca.</span><button className="button light" type="button" onClick={() => { setCatalogSearch(""); setCatalogFamily("Todas"); }}>Limpar filtros</button></div>}
-            <div className="catalog-note"><span>i</span><p>Os catálogos enviados são referências comerciais. Código, cor, medida final, ferragem, disponibilidade, prazo e composição devem ser confirmados antes do fechamento.</p></div>
-            {selectedCatalog && <div className="drawer-backdrop" onClick={() => setSelectedCatalog(null)}><aside className="catalog-drawer" ref={catalogDialogRef} role="dialog" aria-modal="true" aria-label={`Ficha de ${selectedCatalog.title}`} onClick={(event) => event.stopPropagation()}><button className="drawer-close" aria-label="Fechar ficha" onClick={() => setSelectedCatalog(null)}>×</button><span className="family-badge">{selectedCatalog.family}</span><h2>{selectedCatalog.title}</h2><p className="drawer-spec">{selectedCatalog.spec}</p><div className="drawer-section"><span className="mini-label">QUANDO INDICAR</span><p>{selectedCatalog.bestFor}</p></div><div className="drawer-section pitch"><span className="mini-label">ARGUMENTO DE VENDA</span><p>“{selectedCatalog.pitch}”</p><div className="drawer-actions"><button className="copy-button" onClick={() => copyMessage(selectedCatalog.pitch)}>Copiar argumento <span>⧉</span></button><button className="copy-button" onClick={() => { setMessageLine(selectedCatalog.title); setSelectedCatalog(null); navigate("messages"); }}>Planejar mensagem <span>→</span></button></div></div><div className="drawer-section"><span className="mini-label">CONFIRMAR ANTES DE FECHAR</span>{selectedCatalog.checks.map((check) => <label className="drawer-check" key={check}><input type="checkbox" checked={drawerChecks[selectedCatalog.id]?.includes(check) ?? false} onChange={() => toggleCatalogCheck(selectedCatalog.id, check)} /><span className="fake-checkbox">✓</span>{check}</label>)}</div>{selectedCatalog.documentHref && <a className="catalog-pdf-link" href={selectedCatalog.documentHref} target="_blank" rel="noreferrer">Abrir catálogo completo em PDF <span>↗</span></a>}<div className="drawer-source"><span>Fonte</span><strong>{selectedCatalog.source}</strong><small>{brandData[selectedCatalog.brand].catalog}</small></div></aside></div>}
+          <div className="catalog-module">
+            <CatalogWorkspace key={`${authUser.id}-${brand}-${dataLoadAttempt}-${catalogSyncVersion}`} brand={brand} userId={authUser.id} initialProgress={IS_SHARED_API ? progressStateRef.current.brands?.[brand] : undefined} currentBrand={currentBrand} brands={brandData} items={filteredCatalog} totalItemCount={catalogItems.length} studiedCatalogCount={studiedCatalogCount} catalogSearch={catalogSearch} catalogFamily={catalogFamily} families={families} assetHref={publicAssetHref} onSelectBrand={selectBrand} onSearchChange={setCatalogSearch} onFamilyChange={setCatalogFamily} onOpenItem={(item, trigger) => { catalogTriggerRef.current = trigger; setSelectedCatalog(item); }} />
+            {selectedCatalog && <div className="drawer-backdrop" onClick={() => setSelectedCatalog(null)}><aside className="catalog-drawer" ref={catalogDialogRef} role="dialog" aria-modal="true" aria-label={`Ficha de ${selectedCatalog.title}`} onClick={(event) => event.stopPropagation()}><button className="drawer-close" aria-label="Fechar ficha" onClick={() => setSelectedCatalog(null)}>×</button><span className="family-badge">{selectedCatalog.family}</span><h2>{selectedCatalog.title}</h2><p className="drawer-spec">{selectedCatalog.spec}</p><div className="drawer-section"><span className="mini-label">QUANDO INDICAR</span><p>{selectedCatalog.bestFor}</p></div><div className="drawer-section pitch"><span className="mini-label">ARGUMENTO DE VENDA</span><p>“{selectedCatalog.pitch}”</p><div className="drawer-actions"><button className="copy-button" onClick={() => copyMessage(selectedCatalog.pitch)}>Copiar argumento <span>⧉</span></button><button className="copy-button" onClick={() => { setMessageLine(selectedCatalog.title); setSelectedCatalog(null); navigate("messages"); }}>Planejar mensagem <span>→</span></button></div></div><div className="drawer-section"><span className="mini-label">CONFIRMAR ANTES DE FECHAR</span>{selectedCatalog.checks.map((check) => <label className="drawer-check" key={check}><input type="checkbox" checked={drawerChecks[selectedCatalog.id]?.includes(check) ?? false} onChange={() => toggleCatalogCheck(selectedCatalog.id, check)} /><span className="fake-checkbox">✓</span>{check}</label>)}</div>{selectedCatalog.documentHref && <a className="catalog-pdf-link" href={publicAssetHref(selectedCatalog.documentHref)} target="_blank" rel="noreferrer">Abrir catálogo completo em PDF <span>↗</span></a>}<div className="drawer-source"><span>Fonte</span><strong>{selectedCatalog.source}</strong><small>{brandData[selectedCatalog.brand].catalog}</small></div></aside></div>}
           </div>
         )}
 
         {section === "control" && (
           <div className="page-content">
-            <div className="section-intro control-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> CONTROLE COMERCIAL</span><h1>Nada fica solto.<br /><em>Tudo tem próximo passo.</em></h1><p>Use este quadro para organizar os atendimentos da sua conta. A planilha oficial continua sendo atualizada somente quando você pedir.</p></div><div className="control-total"><strong>{portfolioCount}</strong><span>orçamentos informados</span><small>{officialQuoteCount} oficiais · {incompleteQuoteCount} incompletos</small></div></div>
-            <section className="control-rules"><div><span className="rule-number">01</span><strong>Número imutável</strong><p>O oficial não muda.</p></div><div><span className="rule-number">02</span><strong>Um status principal</strong><p>Sem duplicidade de cobrança.</p></div><div><span className="rule-number">03</span><strong>Histórico separado</strong><p>Encerrado não volta sozinho.</p></div><div><span className="rule-number">04</span><strong>Valor exato</strong><p>Centavos preservados.</p></div></section>
-            <section className="panel add-followup"><div><span className="section-kicker">NOVA PENDÊNCIA LOCAL</span><h2>Registrar sem perder tempo</h2></div><form onSubmit={addFollowUp}><input value={newClient} onChange={(event) => setNewClient(event.target.value)} placeholder="Cliente / orçamento" aria-label="Cliente ou orçamento" /><input value={newNext} onChange={(event) => setNewNext(event.target.value)} placeholder="Próxima ação" aria-label="Próxima ação" /><select value={newStatus} onChange={(event) => setNewStatus(event.target.value)} aria-label="Status">{statusOptions.map((status) => <option key={status}>{status}</option>)}</select><select value={newPriority} onChange={(event) => setNewPriority(event.target.value as Priority)} aria-label="Prioridade"><option>Alta</option><option>Média</option><option>Baixa</option></select><button className="button dark" type="submit">Adicionar <span>+</span></button></form></section>
-            <section className="board-heading"><div><span className="section-kicker">QUADRO DE AÇÃO</span><h2>O que merece atenção</h2></div><select value={filterStatus} onChange={(event) => setFilterStatus(event.target.value)} aria-label="Filtrar status"><option>Todos</option>{statusOptions.map((status) => <option key={status}>{status}</option>)}</select></section>
-            <section className="followup-list">{filteredFollowUps.map((item) => <article className={`followup-row ${item.done ? "completed" : ""}`} key={item.id}><button type="button" className={`row-check ${item.done ? "checked" : ""}`} aria-label={item.done ? `Reabrir pendência de ${item.client}` : `Concluir pendência de ${item.client}`} onClick={() => setFollowUps((current) => current.map((follow) => follow.id === item.id ? { ...follow, done: !follow.done } : follow))}>{item.done ? "✓" : ""}</button><div className="follow-main"><strong>{item.client}</strong><span>{item.status}</span></div><div className="follow-next"><small>Próxima ação</small><p>{item.next}</p></div><span className={`priority-badge ${priorityClass(item.priority)}`}>{item.priority}</span>{item.id.startsWith("local-") && <button type="button" className="delete-row" aria-label={`Excluir pendência de ${item.client}`} onClick={() => setFollowUps((current) => current.filter((follow) => follow.id !== item.id))}>×</button>}</article>)}{filteredFollowUps.length === 0 && <div className="empty-state">Nenhuma pendência com este filtro.</div>}</section>
+            <div className="section-intro control-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> CONTROLE COMERCIAL</span><h1>Meus atendimentos</h1><p className="module-caption">Uma visão do que falta, do que foi combinado e de quem precisa de retorno.</p><p>Use este quadro para organizar os atendimentos da sua conta. A planilha oficial continua sendo atualizada somente quando você pedir.</p></div><div className="control-total"><strong>{portfolioCount}</strong><span>orçamentos informados</span><small>{officialQuoteCount} oficiais · {incompleteQuoteCount} incompletos</small></div></div>
+
+
+            <div className="control-workspace"><section className="control-board"><section className="board-heading"><div><span className="section-kicker">QUADRO DE AÇÃO</span><h2>O que merece atenção</h2></div><select value={filterStatus} onChange={(event) => setFilterStatus(event.target.value)} aria-label="Filtrar status"><option>Todos</option>{statusOptions.map((status) => <option key={status}>{status}</option>)}</select></section>
+            <section className="followup-list">
+              {filteredFollowUps.map((item) => <FollowUpRow key={authUser.id + "-" + item.id} item={item}
+                onSave={(values) => { setFollowUps((current) => current.map((follow) => follow.id === item.id ? { ...follow, ...values, id: follow.id } : follow)); showToast("Registro atualizado na sua conta"); }}
+                onToggleDone={() => setFollowUps((current) => current.map((follow) => follow.id === item.id ? { ...follow, done: !follow.done } : follow))}
+                onDelete={() => { setFollowUps((current) => current.filter((follow) => follow.id !== item.id)); showToast("Registro removido da sua conta"); }} />)}
+              {filteredFollowUps.length === 0 && <div className="empty-state">Nenhuma pendência com este filtro.</div>}
+            </section>
+            </section><aside className="control-entry"><section className="panel add-followup"><div><span className="section-kicker">NOVA PENDÊNCIA LOCAL</span><h2>Registrar sem perder tempo</h2></div><form onSubmit={addFollowUp}><input maxLength={160} value={newClient} onChange={(event) => setNewClient(event.target.value)} placeholder="Cliente / orçamento" aria-label="Cliente ou orçamento" /><input maxLength={240} value={newNext} onChange={(event) => setNewNext(event.target.value)} placeholder="Próxima ação" aria-label="Próxima ação" /><label className="quote-amount-field" htmlFor="new-quote-amount"><span>Valor do orçamento (R$) <small>opcional</small></span><input id="new-quote-amount" type="text" inputMode="decimal" maxLength={40} value={newAmount} onChange={(event) => { setNewAmount(event.target.value); setNewAmountError(""); }} placeholder="Ex.: 1.250,50" aria-invalid={Boolean(newAmountError)} aria-describedby={newAmountError ? "new-quote-amount-error" : undefined} /></label>{newAmountError && <p id="new-quote-amount-error" className="quote-amount-error" role="alert">{newAmountError}</p>}<select value={newStatus} onChange={(event) => setNewStatus(event.target.value)} aria-label="Status">{statusOptions.map((status) => <option key={status}>{status}</option>)}</select><select value={newPriority} onChange={(event) => setNewPriority(event.target.value as Priority)} aria-label="Prioridade"><option>Alta</option><option>Média</option><option>Baixa</option></select><button className="button dark" type="submit">Adicionar <span>+</span></button></form></section></aside></div>
             <div className="control-footnote"><span>!</span><p>Campos que não estiverem confirmados devem ficar como <strong>“A confirmar”</strong> ou em branco. Não transforme alternativa em venda e não some opções de cor como se fossem um único negócio.</p></div>
+            <details className="module-reference"><summary>Como manter os registros confiáveis <span>+</span></summary><section className="control-rules"><div><span className="rule-number">01</span><strong>Número imutável</strong><p>O oficial não muda.</p></div><div><span className="rule-number">02</span><strong>Um status principal</strong><p>Sem duplicidade de cobrança.</p></div><div><span className="rule-number">03</span><strong>Histórico separado</strong><p>Encerrado não volta sozinho.</p></div><div><span className="rule-number">04</span><strong>Valor exato</strong><p>Centavos preservados.</p></div></section></details>
           </div>
         )}
 
+        <QuoteRequests key={`quote-requests-${authUser.id}`} userId={authUser.id} seller={authUser.displayName} request={apiFetch} active={section === "quotes"} liveUpdates={workspaceAccess} />
+
+        {section === "marketing" && <MarketingDaily key={authUser.id} seller={authUser.displayName} state={marketingDaily} onChange={setMarketingDaily} />}
+
         {section === "management" && (
           <div className="page-content">
-            <div className="section-intro management-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> GESTÃO SEM EXCESSO</span><h1>Melhore o processo,<br /><em>não só o resultado.</em></h1><p>Gestão é saber onde a venda travou, quem precisa de ação e qual comportamento repetir amanhã.</p></div><div className="management-level"><span>MODELO</span><strong>4 níveis</strong><small>rotina · dados · decisão · melhoria</small></div></div>
-            <section className="level-cards"><article><span>01 · BASE</span><h3>Organizar</h3><p>Cliente, número, valor, status, responsável e próxima ação.</p></article><article><span>02 · RITMO</span><h3>Acompanhar</h3><p>Retornos em timing e pendências que não ficam invisíveis.</p></article><article><span>03 · DECISÃO</span><h3>Priorizar</h3><p>Tempo no que tem medida, necessidade e decisão possível.</p></article><article><span>04 · MELHORAR</span><h3>Aprender</h3><p>Registrar objeções e repetir os argumentos que funcionam.</p></article></section>
+            <div className="section-intro management-intro"><div><span className="eyebrow"><span className="eyebrow-line" /> GESTÃO SEM EXCESSO</span><h1>Minha rotina e resultados</h1><p className="module-caption">Acompanhe os números e feche o ciclo do atendimento.</p><p>Gestão é saber onde a venda travou, quem precisa de ação e qual comportamento repetir amanhã.</p></div><div className="management-level"><span>MODELO</span><strong>4 níveis</strong><small>rotina · dados · decisão · melhoria</small></div></div>
+
             <section className="management-grid"><article className="panel metrics-panel"><div className="panel-heading"><div><span className="section-kicker">PAINEL DE INDICADORES</span><h2>Coloque os números do dia</h2></div><span className="metric-calendar">⌗</span></div><div className="metric-inputs"><label><span>Novos contatos</span><input type="number" min="0" step="1" value={metrics.leads} onChange={(event) => updateMetric("leads", event.target.value)} /></label><label><span>Orçamentos</span><input type="number" min="0" step="1" value={metrics.quotes} onChange={(event) => updateMetric("quotes", event.target.value)} /></label><label><span>Com número oficial</span><input type="number" min="0" step="1" value={metrics.officialQuotes} onChange={(event) => updateMetric("officialQuotes", event.target.value)} /></label><label><span>Incompletos / sem número</span><input type="number" min="0" step="1" value={metrics.incompleteQuotes} onChange={(event) => updateMetric("incompleteQuotes", event.target.value)} /></label><label><span>Retornos feitos</span><input type="number" min="0" step="1" value={metrics.followups} onChange={(event) => updateMetric("followups", event.target.value)} /></label><label><span>Vendas fechadas</span><input type="number" min="0" step="1" value={metrics.closed} onChange={(event) => updateMetric("closed", event.target.value)} /></label></div><div className="metric-results"><div><strong>{formatPercent(metricsConversion)}</strong><span>conversão de orçamento</span></div><div><strong>{formatPercent(metricsReturn)}</strong><span>taxa de retorno</span></div><div><strong>{metrics.ticket ? `R$ ${metrics.ticket.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—"}</strong><span>ticket médio informado</span></div></div><label className="ticket-input"><span>Ticket médio (opcional)</span><input type="number" min="0" step="0.01" value={metrics.ticket || ""} onChange={(event) => updateMetric("ticket", event.target.value)} placeholder="R$" /></label></article><article className="panel daily-panel"><div className="panel-heading"><div><span className="section-kicker">ROTINA DIÁRIA</span><h2>Feche o ciclo</h2></div><span className="daily-progress">{dailyDone.length}/4</span></div><div className="daily-list">{dailyChecks.map((check) => <label className={`daily-row ${dailyDone.includes(check.id) ? "done" : ""}`} key={check.id}><input type="checkbox" checked={dailyDone.includes(check.id)} onChange={() => toggleDaily(check.id)} /><span className="fake-checkbox">✓</span><span><strong>{check.title}</strong><small>{check.description}</small></span></label>)}</div><div className="daily-footer"><span>Consistência &gt; memória</span><div className="mini-progress"><span style={{ width: `${(dailyDone.length / dailyChecks.length) * 100}%` }} /></div></div></article></section>
             <section className="management-callout"><span className="callout-icon">↗</span><div><span className="section-kicker">VISÃO DE GESTOR</span><h2>O melhor atendimento é aquele que deixa o próximo atendimento mais fácil.</h2><p>Use as objeções, dúvidas e medidas que aparecem todos os dias para enriquecer o roteiro e o catálogo. Se uma informação não estiver confirmada, preserve a dúvida até a fonte correta.</p></div><button className="button ghost" onClick={() => navigate("catalog")}>Voltar ao catálogo <span>→</span></button></section>
+            <details className="module-reference"><summary>Modelo de gestão em quatro níveis <span>+</span></summary><section className="level-cards"><article><span>01 · BASE</span><h3>Organizar</h3><p>Cliente, número, valor, status, responsável e próxima ação.</p></article><article><span>02 · RITMO</span><h3>Acompanhar</h3><p>Retornos em timing e pendências que não ficam invisíveis.</p></article><article><span>03 · DECISÃO</span><h3>Priorizar</h3><p>Tempo no que tem medida, necessidade e decisão possível.</p></article><article><span>04 · MELHORAR</span><h3>Aprender</h3><p>Registrar objeções e repetir os argumentos que funcionam.</p></article></section></details>
           </div>
         )}
+        <footer className="workspace-footer"><span>MULT PORTAS · GUIA INTERNO</span><span>{LOCAL_STORAGE_MODE ? "Dados desta conta neste aparelho" : "Dados separados por funcionário"}</span><span>{studiedCatalogCount} catálogos · {studiedBrandCount} marcas</span></footer>
       </section>
       {toast && <div className={`toast ${toast.kind}`} role={toast.kind === "error" ? "alert" : "status"} aria-live={toast.kind === "error" ? "assertive" : "polite"}>{toast.kind === "success" ? "✓" : toast.kind === "error" ? "!" : "i"} {toast.message}</div>}
     </main>
+    {!workspaceAccess && <SiteAnnouncement key={`site-announcement-${authUser.id}`} userId={authUser.id} storageScope={IS_SHARED_API ? sharedApiBaseUrl : LOCAL_STORAGE_MODE ? "local" : "server"} onOpenQuotes={() => navigate("quotes")} />}
+    </>
   );
 }
